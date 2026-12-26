@@ -9,8 +9,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -78,12 +80,20 @@ static constexpr std::array<ThemePalette, 6> kThemes {{
 struct SongAnalysisData {
     bool analyzedFromAudio = false;
     std::string songTitle = "Unanalyzed (Using BPM)";
+    int importedSongID = 0;
     float detectedBPM = 130.f;
     double durationSec = 60.0;
     float dropTimeSec = 15.f;
     std::vector<float> beatTimes;
     std::vector<float> beatEnergies;
     std::array<float, 16> bandPeaks {};
+};
+
+struct DiscoveredAudioFile {
+    std::filesystem::path fullPath;
+    std::string displayName;
+    std::string folderTag;
+    uintmax_t fileSizeBytes = 0;
 };
 
 struct SuiteState {
@@ -94,14 +104,13 @@ struct SuiteState {
     float bpm = 130.f;
     bool songSync = true;
     std::string customMp3Path = "";
-    int scannedMp3Index = 0;
 
     int maxObjects = 25000;
     bool unlimitedObjects = false;
 
     SpeedMode speedMode = SpeedMode::SongAuto;
     SizeMode sizeMode = SizeMode::Normal;
-    bool placeStartPos = true;
+    bool placeStartPos = false;
 
     bool allowCube = true;
     bool allowShip = true;
@@ -309,67 +318,114 @@ namespace EditorSuiteEngine {
     }
 
     // ========================================================================
-    // MP3 FILE DISCOVERY & MPEG FRAME + ID3V2 AUDIO ANALYZER
+    // MP3 FILE DISCOVERY, DIRECT GD LEVEL IMPORT, & MPEG AUDIO ANALYZER
     // ========================================================================
-    std::vector<std::filesystem::path> getCommonSearchDirs() {
-        std::vector<std::filesystem::path> dirs;
-        auto addUnique = [&](std::filesystem::path const& p) {
+    std::filesystem::path getGdSongsDirectory() {
+        if (auto* mdm = MusicDownloadManager::sharedState()) {
+            std::string samplePath = std::string(mdm->pathForSong(1));
+            if (!samplePath.empty()) {
+                std::filesystem::path p(samplePath);
+                if (!p.parent_path().empty()) {
+                    return p.parent_path();
+                }
+            }
+        }
+        return toStdPath(geode::dirs::getSaveDir());
+    }
+
+    struct LabeledDir {
+        std::filesystem::path path;
+        std::string tag;
+    };
+
+    std::vector<LabeledDir> getLabeledSearchDirs() {
+        std::vector<LabeledDir> dirs;
+        auto addUnique = [&](std::filesystem::path const& p, std::string const& tag) {
             if (p.empty()) return;
             std::error_code ec;
             if (std::filesystem::exists(p, ec) && std::filesystem::is_directory(p, ec)) {
                 for (auto const& existing : dirs) {
-                    if (existing == p) return;
+                    if (existing.path == p) return;
                 }
-                dirs.push_back(p);
+                dirs.push_back({ p, tag });
             }
         };
 
-        if (auto* fu = CCFileUtils::sharedFileUtils()) {
-            std::filesystem::path wDir(std::string(fu->getWritablePath()));
-            addUnique(wDir);
-            addUnique(wDir / "songs");
-        }
+        addUnique(getGdSongsDirectory(), "GD Songs");
 
         std::filesystem::path saveStd = toStdPath(geode::dirs::getSaveDir());
         std::filesystem::path gameStd = toStdPath(geode::dirs::getGameDir());
-        addUnique(saveStd);
-        addUnique(saveStd / "songs");
-        addUnique(gameStd);
-        addUnique(gameStd / "Resources");
-        addUnique(gameStd / "songs");
+        addUnique(saveStd, "GD Save");
+        addUnique(saveStd / "songs", "GD Songs");
+        addUnique(gameStd, "GD Folder");
+        addUnique(gameStd / "Resources", "GD Res");
+        addUnique(gameStd / "songs", "GD Songs");
+
+        if (auto* fu = CCFileUtils::sharedFileUtils()) {
+            std::filesystem::path wDir(std::string(fu->getWritablePath()));
+            addUnique(wDir, "GD Data");
+            addUnique(wDir / "songs", "GD Songs");
+        }
 
 #ifdef _WIN32
-        auto userHome = saveStd.parent_path().parent_path().parent_path();
-        if (!userHome.empty()) {
-            addUnique(userHome / "Downloads");
-            addUnique(userHome / "Music");
-            addUnique(userHome / "Desktop");
+        if (const char* up = std::getenv("USERPROFILE")) {
+            std::filesystem::path home(up);
+            addUnique(home / "Downloads", "Downloads");
+            addUnique(home / "Music", "Music");
+            addUnique(home / "Desktop", "Desktop");
+            addUnique(home / "Documents", "Documents");
+            addUnique(home / "OneDrive" / "Downloads", "OneDrive DL");
+            addUnique(home / "OneDrive" / "Music", "OneDrive Music");
+            addUnique(home / "OneDrive" / "Desktop", "OneDrive Desk");
+        }
+        auto inferredHome = saveStd.parent_path().parent_path().parent_path();
+        if (!inferredHome.empty()) {
+            addUnique(inferredHome / "Downloads", "Downloads");
+            addUnique(inferredHome / "Music", "Music");
+            addUnique(inferredHome / "Desktop", "Desktop");
         }
 #else
-        addUnique("/sdcard/Download");
-        addUnique("/sdcard/Downloads");
-        addUnique("/sdcard/Music");
-        addUnique("/storage/emulated/0/Download");
-        addUnique("/storage/emulated/0/Music");
+        if (const char* hm = std::getenv("HOME")) {
+            std::filesystem::path home(hm);
+            addUnique(home / "Downloads", "Downloads");
+            addUnique(home / "Music", "Music");
+            addUnique(home / "Desktop", "Desktop");
+        }
+        addUnique("/sdcard/Download", "Download");
+        addUnique("/sdcard/Downloads", "Downloads");
+        addUnique("/sdcard/Music", "Music");
+        addUnique("/sdcard/Documents", "Documents");
+        addUnique("/storage/emulated/0/Download", "Download");
+        addUnique("/storage/emulated/0/Downloads", "Downloads");
+        addUnique("/storage/emulated/0/Music", "Music");
 #endif
         return dirs;
     }
 
-    std::vector<std::filesystem::path> findAvailableMp3Files() {
-        std::vector<std::filesystem::path> found;
+    std::vector<DiscoveredAudioFile> scanAllAvailableAudioFiles() {
+        std::vector<DiscoveredAudioFile> out;
         std::error_code ec;
-        for (auto const& dir : getCommonSearchDirs()) {
-            for (auto const& entry : std::filesystem::directory_iterator(dir, ec)) {
+        for (auto const& ld : getLabeledSearchDirs()) {
+            for (auto const& entry : std::filesystem::directory_iterator(ld.path, ec)) {
                 if (ec) break;
                 if (!entry.is_regular_file(ec)) continue;
                 std::string ext = toLowerAscii(entry.path().extension().string());
                 if (ext == ".mp3" || ext == ".ogg") {
-                    found.push_back(entry.path());
-                    if (found.size() >= 64) return found;
+                    uintmax_t sz = entry.file_size(ec);
+                    out.push_back({
+                        entry.path(),
+                        entry.path().filename().string(),
+                        ld.tag,
+                        sz
+                    });
+                    if (out.size() >= 180) return out;
                 }
             }
         }
-        return found;
+        std::sort(out.begin(), out.end(), [](DiscoveredAudioFile const& a, DiscoveredAudioFile const& b) {
+            return a.displayName < b.displayName;
+        });
+        return out;
     }
 
     bool resolveMp3InputPath(std::string const& rawInput, std::filesystem::path& outPath) {
@@ -388,9 +444,9 @@ namespace EditorSuiteEngine {
             names.push_back(cleaned + ".mp3");
         }
 
-        for (auto const& dir : getCommonSearchDirs()) {
+        for (auto const& ld : getLabeledSearchDirs()) {
             for (auto const& nm : names) {
-                std::filesystem::path cand = dir / nm;
+                std::filesystem::path cand = ld.path / nm;
                 if (std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec)) {
                     outPath = cand;
                     return true;
@@ -398,6 +454,64 @@ namespace EditorSuiteEngine {
             }
         }
         return false;
+    }
+
+    int computeCustomSongIDForFile(std::filesystem::path const& filePath) {
+        std::string stem = filePath.stem().string();
+        bool allDigits = !stem.empty();
+        for (char c : stem) {
+            if (c < '0' || c > '9') { allDigits = false; break; }
+        }
+        if (allDigits) {
+            int numeric = geode::utils::numFromString<int>(stem).unwrapOr(0);
+            if (numeric > 0 && numeric < 100000000) return numeric;
+        }
+        uint32_t hash = 2166136261u;
+        for (unsigned char c : filePath.filename().string()) {
+            hash ^= c;
+            hash *= 16777619u;
+        }
+        return 9500001 + static_cast<int>(hash % 499999u);
+    }
+
+    int importAudioFileIntoLevel(LevelEditorLayer* lel, std::filesystem::path const& srcFile) {
+        std::error_code ec;
+        if (!std::filesystem::exists(srcFile, ec) || !std::filesystem::is_regular_file(srcFile, ec)) {
+            return 0;
+        }
+
+        int songID = computeCustomSongIDForFile(srcFile);
+        std::filesystem::path targetPath;
+
+        if (auto* mdm = MusicDownloadManager::sharedState()) {
+            std::string pStr = std::string(mdm->pathForSong(songID));
+            if (!pStr.empty()) {
+                targetPath = std::filesystem::path(pStr);
+            }
+        }
+        if (targetPath.empty()) {
+            std::string ext = toLowerAscii(srcFile.extension().string());
+            if (ext != ".ogg") ext = ".mp3";
+            targetPath = getGdSongsDirectory() / fmt::format("{}{}", songID, ext);
+        }
+
+        if (!targetPath.parent_path().empty()) {
+            std::filesystem::create_directories(targetPath.parent_path(), ec);
+        }
+
+        if (srcFile != targetPath) {
+            std::filesystem::copy_file(srcFile, targetPath, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                return 0;
+            }
+        }
+
+        if (lel && lel->m_level) {
+            lel->m_level->m_songID = songID;
+            lel->m_level->m_audioTrack = 0;
+        }
+        g_songData.importedSongID = songID;
+        return songID;
     }
 
     bool readFileBytes(std::filesystem::path const& path, std::vector<uint8_t>& outBytes) {
@@ -603,29 +717,47 @@ namespace EditorSuiteEngine {
 
         std::filesystem::path resolvedCustom;
         if (forceCustomMp3 && resolveMp3InputPath(g_state.customMp3Path, resolvedCustom)) {
+            int importedID = importAudioFileIntoLevel(lel, resolvedCustom);
+            if (importedID > 0) {
+                songID = importedID;
+            }
             if (readFileBytes(resolvedCustom, audioBytes)) {
                 sourceLabel = resolvedCustom.filename().string();
             }
         }
 
         if (audioBytes.empty() && !forceCustomMp3 && songID > 0) {
-            sourceLabel = fmt::format("NG Song #{}", songID);
-            for (auto const& dir : getCommonSearchDirs()) {
-                std::error_code ec;
-                std::array<std::filesystem::path, 2> cands = {
-                    dir / fmt::format("{}.mp3", songID),
-                    dir / fmt::format("{}.ogg", songID)
-                };
-                for (auto const& c : cands) {
-                    if (std::filesystem::exists(c, ec) && readFileBytes(c, audioBytes)) {
-                        break;
+            sourceLabel = fmt::format("Song #{}", songID);
+            if (auto* mdm = MusicDownloadManager::sharedState()) {
+                std::string pStr = std::string(mdm->pathForSong(songID));
+                if (!pStr.empty()) {
+                    std::error_code ec;
+                    std::filesystem::path mdmPath(pStr);
+                    if (std::filesystem::exists(mdmPath, ec)) {
+                        readFileBytes(mdmPath, audioBytes);
                     }
                 }
-                if (!audioBytes.empty()) break;
+            }
+            if (audioBytes.empty()) {
+                for (auto const& ld : getLabeledSearchDirs()) {
+                    std::error_code ec;
+                    std::array<std::filesystem::path, 2> cands = {
+                        ld.path / fmt::format("{}.mp3", songID),
+                        ld.path / fmt::format("{}.ogg", songID)
+                    };
+                    for (auto const& c : cands) {
+                        if (std::filesystem::exists(c, ec) && readFileBytes(c, audioBytes)) {
+                            break;
+                        }
+                    }
+                    if (!audioBytes.empty()) break;
+                }
             }
         }
 
         if (audioBytes.empty() && resolveMp3InputPath(g_state.customMp3Path, resolvedCustom)) {
+            int importedID = importAudioFileIntoLevel(lel, resolvedCustom);
+            if (importedID > 0) songID = importedID;
             if (readFileBytes(resolvedCustom, audioBytes)) {
                 sourceLabel = resolvedCustom.filename().string();
             }
@@ -788,7 +920,8 @@ namespace EditorSuiteEngine {
 
         if (showToast) {
             Notification::create(
-                fmt::format("{} ({}): {:.0f} BPM | Drop @ {:.1f}s",
+                fmt::format("{}{} ({}): {:.0f} BPM | Drop @{:.1f}s",
+                    g_songData.importedSongID > 0 ? fmt::format("Imported #{} ", g_songData.importedSongID) : "",
                     g_songData.analyzedFromAudio ? "Analyzed" : "BPM Sync",
                     formatMinutesSeconds(g_songData.durationSec),
                     g_songData.detectedBPM,
@@ -869,7 +1002,7 @@ namespace EditorSuiteEngine {
 
         for (float ax = startX + 120.f; ax < endX - 120.f; ax += 180.f) {
             if (!bs.canAdd(3)) break;
-            float ay = baseY + 255.f + ((static_cast<int>(ax / 180) % 2) * 30.f);
+            float ay = baseY + 285.f + ((static_cast<int>(ax / 180) % 2) * 30.f);
             bs.addRaw(fmt::format("1,467,2,{},3,{},6,45,21,{},24,1,25,2,32,0.75,57,{};",
                 ax, ay, g_state.detailChannel, airGroup), 1);
             bs.addRaw(fmt::format("1,503,2,{},3,{},21,{},24,1,25,1,32,0.9,57,{};",
@@ -924,6 +1057,8 @@ namespace EditorSuiteEngine {
         }
     }
 
+    // Portals placed at baseY + 45 (ground level, Y=150) AND baseY + 135 (aerial level, Y=240)
+    // so the player NEVER passes under or over a transition portal regardless of mode or StartPos!
     void emitCleanTransitionGate(BuildStream& bs, float& x, float baseY, int groupID, int speedPortalID, bool isMini, int modePortalID, const char* signLabel) {
         for (int b = 0; b < 5; ++b) {
             emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
@@ -931,15 +1066,25 @@ namespace EditorSuiteEngine {
         if (signLabel && signLabel[0] != '\0' && !bs.compactMode) {
             emitLilSign(bs, x, baseY, signLabel, groupID);
         }
-        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", speedPortalID, x + 30.f, baseY + 75.f, groupID), 1);
-        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", isMini ? 101 : 99, x + 60.f, baseY + 75.f, groupID), 1);
-        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", modePortalID, x + 90.f, baseY + 75.f, groupID), 1);
+        // Speed portal (ground + mid-air coverage)
+        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", speedPortalID, x + 30.f, baseY + 45.f, groupID), 1);
+        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", speedPortalID, x + 30.f, baseY + 135.f, groupID), 1);
+
+        // Size portal (ground + mid-air coverage)
+        int sizeID = isMini ? 101 : 99;
+        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", sizeID, x + 60.f, baseY + 45.f, groupID), 1);
+        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", sizeID, x + 60.f, baseY + 135.f, groupID), 1);
+
+        // Gamemode portal (ground + mid-air coverage)
+        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", modePortalID, x + 90.f, baseY + 45.f, groupID), 1);
+        bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", modePortalID, x + 90.f, baseY + 135.f, groupID), 1);
+
         x += 150.f;
     }
 
     void emitPlayerCube(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec, std::mt19937& rng) {
         float safeGap = snap30(std::clamp(uPerSec * 0.22f, 60.f, 150.f));
-        std::uniform_int_distribution<int> patDist(0, g_state.allowOrbsPads ? 4 : 1);
+        std::uniform_int_distribution<int> patDist(0, g_state.allowOrbsPads ? 3 : 1);
 
         while (x + 240.f <= targetEndX && bs.canAdd(8)) {
             int pat = patDist(rng);
@@ -954,7 +1099,7 @@ namespace EditorSuiteEngine {
                 for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, x3 + b * 30.f, baseY, groupID, b == 1);
                 x = x3 + 90.f;
             } else if (pat == 1) {
-                int blocks = static_cast<int>(safeGap / 30.f) + 4;
+                int blocks = static_cast<int>(safeGap / 30.f) + 5;
                 if (x + blocks * 30.f > targetEndX) break;
                 for (int b = 0; b < blocks; ++b) {
                     emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, b % 2 == 0);
@@ -975,7 +1120,7 @@ namespace EditorSuiteEngine {
                 float landX = platX + 120.f + safeGap;
                 for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, false);
                 x = landX + 90.f;
-            } else if (pat == 3 && x + 390.f <= targetEndX) {
+            } else if (x + 390.f <= targetEndX) {
                 emitCustomGroundColumn(bs, x, baseY, groupID, false);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
                 float dashX = x + 75.f;
@@ -989,23 +1134,6 @@ namespace EditorSuiteEngine {
                 for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, b == 1);
                 bs.addRaw(fmt::format("1,1859,2,{},3,{},57,{};", landX + 15.f, baseY + 45.f, groupID), 1);
                 x = landX + 120.f;
-            } else if (x + safeGap + 390.f <= targetEndX) {
-                emitCustomGroundColumn(bs, x, baseY, groupID, false);
-                emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
-                float spX = x + 75.f;
-                float ceilY = baseY + 150.f;
-                bs.addRaw(fmt::format("1,3004,2,{},3,{},57,{};", spX, baseY + 45.f, groupID), 1);
-                for (int b = 0; b < 5; ++b) {
-                    bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", spX + b * 30.f, ceilY, groupID), 1);
-                    if (!bs.compactMode) {
-                        bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,5,25,3,57,{};", spX + b * 30.f, ceilY, g_state.detailChannel, groupID), 1);
-                    }
-                }
-                float blueX = spX + 165.f;
-                bs.addRaw(fmt::format("1,84,2,{},3,{},57,{};", blueX, ceilY - 45.f, groupID), 1);
-                float landX = blueX + safeGap;
-                for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, false);
-                x = landX + 120.f;
             } else {
                 break;
             }
@@ -1017,7 +1145,15 @@ namespace EditorSuiteEngine {
     }
 
     void emitPlayerWave(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, bool isMini, std::mt19937& rng) {
-        float gap = isMini ? 165.f : 150.f;
+        float gap = isMini ? 180.f : 165.f;
+
+        // 3-block flat entry funnel so Wave never crashes into a slope right out of the portal
+        for (int e = 0; e < 3 && x + 30.f <= targetEndX && bs.canAdd(2); ++e) {
+            emitCustomGroundColumn(bs, x, baseY, groupID, false);
+            bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, baseY + gap + 30.f, groupID), 1);
+            x += 30.f;
+        }
+
         float currentY = baseY + 30.f;
         std::uniform_int_distribution<int> dirDist(0, 1);
         int leg = 0;
@@ -1060,14 +1196,14 @@ namespace EditorSuiteEngine {
 
     void emitPlayerFlightCorridor(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, int modeID, std::mt19937& rng) {
         float floorY = baseY;
-        float ceilY = baseY + 210.f;
+        float ceilY = baseY + 240.f;
         std::uniform_int_distribution<int> shiftDist(-1, 1);
         int idx = 0;
 
         while (x + 210.f <= targetEndX && bs.canAdd(8)) {
-            int delta = shiftDist(rng);
+            int delta = (idx == 0) ? 0 : shiftDist(rng);
             float nextFloor = std::clamp(floorY + delta * 30.f, baseY, baseY + 60.f);
-            float nextCeil  = nextFloor + 210.f;
+            float nextCeil  = nextFloor + 240.f;
 
             if (nextFloor > floorY) {
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,0,57,{};", x, nextFloor, groupID), 1);
@@ -1091,7 +1227,7 @@ namespace EditorSuiteEngine {
 
             float midY = snap30((floorY + ceilY) * 0.5f);
             if (modeID == 1933) {
-                bs.addRaw(fmt::format("1,88,2,{},3,{},57,{};", x + 90.f, midY, groupID), 1);
+                bs.addRaw(fmt::format("1,84,2,{},3,{},57,{};", x + 90.f, midY, groupID), 1);
             } else if (idx % 3 == 1 && g_state.allowOrbsPads) {
                 bs.addRaw(fmt::format("1,141,2,{},3,{},57,{};", x + 90.f, midY, groupID), 1);
                 bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", x + 90.f, floorY + 30.f, groupID), 1);
@@ -1113,8 +1249,8 @@ namespace EditorSuiteEngine {
     }
 
     void emitPlayerBallSpider(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec) {
-        float ceilY = baseY + 120.f;
-        float step = snap30(std::clamp(uPerSec * 0.45f, 120.f, 210.f));
+        float ceilY = baseY + 150.f;
+        float step = snap30(std::clamp(uPerSec * 0.48f, 150.f, 240.f));
         int idx = 0;
 
         while (x + step <= targetEndX && bs.canAdd(6)) {
@@ -1129,9 +1265,6 @@ namespace EditorSuiteEngine {
             if (idx > 0) {
                 if (idx % 2 == 1) {
                     bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", x + 60.f, baseY + 30.f, groupID), 1);
-                    if (g_state.allowOrbsPads && idx % 3 == 1) {
-                        bs.addRaw(fmt::format("1,84,2,{},3,{},57,{};", x + 30.f, baseY + 60.f, groupID), 1);
-                    }
                 } else {
                     bs.addRaw(fmt::format("1,8,2,{},3,{},6,180,57,{};", x + 60.f, ceilY - 30.f, groupID), 1);
                 }
@@ -1187,7 +1320,8 @@ namespace EditorSuiteEngine {
             x += step;
             ++idx;
         }
-        bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 60.f, groupID), 1);
+        bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 45.f, groupID), 1);
+        bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 135.f, groupID), 1);
         while (x < targetEndX - 1.f && bs.canAdd(1)) {
             emitCustomGroundColumn(bs, x, baseY, groupID, false);
             x += 30.f;
@@ -1290,7 +1424,9 @@ namespace EditorSuiteEngine {
         std::random_device rd;
         std::mt19937 rng(rd());
 
-        float startX = getCameraCenterX(ui);
+        // When StartPos is OFF, start cleanly at X = 150 (right after spawn runway X=0..150)
+        // so playing from 0% seamlessly hits the first portals and obstacles with zero void!
+        float startX = g_state.placeStartPos ? getCameraCenterX(ui) : 150.f;
         float x = startX;
         float baseY = 105.f;
 
@@ -1298,6 +1434,11 @@ namespace EditorSuiteEngine {
             emitCustomGroundColumn(bs, startX - 60.f, baseY, mainGroup, false);
             emitCustomGroundColumn(bs, startX - 30.f, baseY, mainGroup, false);
             bs.addRaw(fmt::format("1,31,2,{},3,{},57,{};", startX, baseY + 30.f, mainGroup), 1);
+        } else {
+            // Smooth lead-in floor from X=60 to X=150 so the player is grounded right into the start gate
+            for (float lx = 60.f; lx < startX; lx += 30.f) {
+                emitCustomGroundColumn(bs, lx, baseY, mainGroup, false);
+            }
         }
 
         double startTimeOffset = std::max(0.0, (startX - 150.0) / 311.58);
@@ -1390,7 +1531,7 @@ namespace EditorSuiteEngine {
         }
 
         emitLilSign(bs, x, baseY, "GG!", mainGroup);
-        for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, mainGroup, false);
+        for (int b = 0; b < 5; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, mainGroup, false);
 
         emitAirAndBackgroundDeco(bs, startX, x, baseY, bgGroup, airGroup);
         emitSongSyncedTriggers(bs, beatXs, beatEnergies, baseY + 300.f, mainGroup, bgGroup);
@@ -1664,7 +1805,7 @@ namespace EditorSuiteEngine {
 
             case CrazyFXType::BossCoreArena:
                 emitRobTopClubstepMonster(bs, x + 330.f, 210.f, mainGroup, spinGroup, beatDt, beatDx);
-                bs.addRaw(fmt::format("1,13,2,{},3,195,57,{};", x, mainGroup), 1);
+                bs.addRaw(fmt::format("1,13,2,{},3,150,57,{};", x, mainGroup), 1);
                 break;
         }
 
@@ -1797,6 +1938,183 @@ namespace EditorSuiteEngine {
     }
 }
 
+// ============================================================================
+// IN-GAME .MP3 FILE BROWSER & DIRECT GD LEVEL IMPORTER POPUP
+// ============================================================================
+class Mp3BrowserPopup : public Popup {
+protected:
+    std::vector<DiscoveredAudioFile> m_files;
+    int m_page = 0;
+    CCLayer* m_listLayer = nullptr;
+    CCLabelBMFont* m_pageLabel = nullptr;
+    std::function<void(std::filesystem::path const&)> m_onPicked;
+
+    bool init(std::function<void(std::filesystem::path const&)> onPicked) {
+        if (!Popup::init(446.f, 294.f)) return false;
+        m_onPicked = std::move(onPicked);
+        this->setTitle("Import .MP3 File into Level");
+
+        auto winSize = m_mainLayer->getContentSize();
+        float cx = winSize.width / 2.f;
+
+        m_listLayer = CCLayer::create();
+        m_listLayer->setContentSize(winSize);
+        m_mainLayer->addChild(m_listLayer, 2);
+
+        auto navMenu = CCMenu::create();
+        navMenu->setPosition({ cx, 36.f });
+        m_mainLayer->addChild(navMenu, 5);
+
+        auto prevBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("< Prev", "goldFont.fnt", "GJ_button_04.png", 0.48f),
+            this, menu_selector(Mp3BrowserPopup::onPrevPage)
+        );
+        prevBtn->setPosition({ -155.f, 0.f });
+        navMenu->addChild(prevBtn);
+
+        auto refreshBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Rescan Folders", "goldFont.fnt", "GJ_button_05.png", 0.48f),
+            this, menu_selector(Mp3BrowserPopup::onRefresh)
+        );
+        refreshBtn->setPosition({ 0.f, 0.f });
+        navMenu->addChild(refreshBtn);
+
+        auto nextBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Next >", "goldFont.fnt", "GJ_button_04.png", 0.48f),
+            this, menu_selector(Mp3BrowserPopup::onNextPage)
+        );
+        nextBtn->setPosition({ 155.f, 0.f });
+        navMenu->addChild(nextBtn);
+
+        m_pageLabel = CCLabelBMFont::create("", "goldFont.fnt");
+        m_pageLabel->setScale(0.42f);
+        m_pageLabel->setPosition({ cx, 60.f });
+        m_mainLayer->addChild(m_pageLabel);
+
+        auto hintLbl = CCLabelBMFont::create(
+            fmt::format("GD Songs Dir: {}", EditorSuiteEngine::getGdSongsDirectory().string()).c_str(),
+            "chatFont.fnt"
+        );
+        hintLbl->setScale(0.55f);
+        hintLbl->setColor({ 180, 210, 255 });
+        hintLbl->setPosition({ cx, 14.f });
+        m_mainLayer->addChild(hintLbl);
+
+        reloadFiles();
+        return true;
+    }
+
+    void reloadFiles() {
+        m_files = EditorSuiteEngine::scanAllAvailableAudioFiles();
+        m_page = 0;
+        renderPage();
+    }
+
+    void renderPage() {
+        if (!m_listLayer) return;
+        m_listLayer->removeAllChildrenWithCleanup(true);
+
+        auto winSize = m_mainLayer->getContentSize();
+        float cx = winSize.width / 2.f;
+
+        if (m_files.empty()) {
+            auto emptyLbl = CCLabelBMFont::create(
+                "No .mp3 files found in Downloads, Music, Desktop, or GD Songs.\nPut an .mp3 in your Downloads or GD folder and click Rescan!",
+                "goldFont.fnt"
+            );
+            emptyLbl->setScale(0.42f);
+            emptyLbl->setAlignment(kCCTextAlignmentCenter);
+            emptyLbl->setPosition({ cx, winSize.height / 2.f + 10.f });
+            m_listLayer->addChild(emptyLbl);
+            m_pageLabel->setString("0 files found");
+            return;
+        }
+
+        constexpr int kPerPage = 6;
+        int totalPages = std::max(1, static_cast<int>((m_files.size() + kPerPage - 1) / kPerPage));
+        m_page = std::clamp(m_page, 0, totalPages - 1);
+
+        int startIdx = m_page * kPerPage;
+        int endIdx = std::min<int>(static_cast<int>(m_files.size()), startIdx + kPerPage);
+
+        auto rowMenu = CCMenu::create();
+        rowMenu->setPosition({ cx, 0.f });
+        m_listLayer->addChild(rowMenu);
+
+        for (int i = startIdx; i < endIdx; ++i) {
+            int row = i - startIdx;
+            float y = winSize.height - 58.f - row * 31.f;
+            auto const& item = m_files[i];
+
+            std::string shortName = item.displayName;
+            if (shortName.size() > 30) {
+                shortName = shortName.substr(0, 27) + "...";
+            }
+
+            double mb = static_cast<double>(item.fileSizeBytes) / (1024.0 * 1024.0);
+            auto nameLbl = CCLabelBMFont::create(
+                fmt::format("[{}] {} ({:.1f} MB)", item.folderTag, shortName, mb).c_str(),
+                "bigFont.fnt"
+            );
+            nameLbl->setAnchorPoint({ 0.f, 0.5f });
+            nameLbl->setScale(0.31f);
+            nameLbl->setPosition({ cx - 205.f, y });
+            m_listLayer->addChild(nameLbl);
+
+            auto pickBtn = CCMenuItemSpriteExtra::create(
+                ButtonSprite::create("Import", "goldFont.fnt", "GJ_button_01.png", 0.44f),
+                this, menu_selector(Mp3BrowserPopup::onPickRow)
+            );
+            pickBtn->setTag(i);
+            pickBtn->setPosition({ 172.f, y });
+            rowMenu->addChild(pickBtn);
+        }
+
+        m_pageLabel->setString(fmt::format("Page {} / {} ({} audio files found)", m_page + 1, totalPages, m_files.size()).c_str());
+    }
+
+    void onPrevPage(CCObject*) {
+        if (m_page > 0) {
+            m_page--;
+            renderPage();
+        }
+    }
+
+    void onNextPage(CCObject*) {
+        constexpr int kPerPage = 6;
+        int totalPages = std::max(1, static_cast<int>((m_files.size() + kPerPage - 1) / kPerPage));
+        if (m_page + 1 < totalPages) {
+            m_page++;
+            renderPage();
+        }
+    }
+
+    void onRefresh(CCObject*) {
+        reloadFiles();
+    }
+
+    void onPickRow(CCObject* sender) {
+        if (!sender) return;
+        int idx = sender->getTag();
+        if (idx >= 0 && idx < static_cast<int>(m_files.size())) {
+            auto chosen = m_files[idx].fullPath;
+            if (m_onPicked) m_onPicked(chosen);
+            this->onClose(nullptr);
+        }
+    }
+
+public:
+    static Mp3BrowserPopup* create(std::function<void(std::filesystem::path const&)> onPicked) {
+        auto ret = new Mp3BrowserPopup();
+        if (ret && ret->init(std::move(onPicked))) {
+            ret->autorelease();
+            return ret;
+        }
+        CC_SAFE_DELETE(ret);
+        return nullptr;
+    }
+};
+
 class EditorSuitePopup : public Popup {
 protected:
     EditorUI* m_editorUI = nullptr;
@@ -1831,7 +2149,7 @@ protected:
             EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, false);
         }
 
-        this->setTitle("Editor Suite v5.1 — MP3 & Exact Song Sync Studio");
+        this->setTitle("Editor Suite v5.2 — MP3 Importer & Player-Level Builder");
 
         auto winSize = m_mainLayer->getContentSize();
         float cx = winSize.width / 2.f;
@@ -1903,7 +2221,10 @@ protected:
             }
         }
         if (m_mp3Input) {
-            g_state.customMp3Path = EditorSuiteEngine::trimString(std::string(m_mp3Input->getString()));
+            std::string typed = EditorSuiteEngine::trimString(std::string(m_mp3Input->getString()));
+            if (!typed.empty()) {
+                g_state.customMp3Path = typed;
+            }
         }
         if (m_bpmInput) {
             float b = geode::utils::numFromString<float>(m_bpmInput->getString()).unwrapOr(g_state.bpm);
@@ -1963,24 +2284,26 @@ protected:
         mp3Lbl->setPosition({ cx - 202.f, cy + 20.f });
         page->addChild(mp3Lbl);
 
-        m_mp3Input = TextInput::create(186.f, "song.mp3 or path");
-        m_mp3Input->setPosition({ cx - 90.f, cy + 20.f });
-        m_mp3Input->setString(g_state.customMp3Path);
+        m_mp3Input = TextInput::create(172.f, "Pick or type .mp3");
+        m_mp3Input->setPosition({ cx - 96.f, cy + 20.f });
+        if (!g_state.customMp3Path.empty()) {
+            m_mp3Input->setString(std::filesystem::path(g_state.customMp3Path).filename().string());
+        }
         page->addChild(m_mp3Input);
 
-        auto loadMp3Btn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Load MP3", "goldFont.fnt", "GJ_button_01.png", 0.46f),
+        auto browseMp3Btn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Browse MP3s", "goldFont.fnt", "GJ_button_01.png", 0.45f),
+            this, menu_selector(EditorSuitePopup::onBrowseMp3Files)
+        );
+        browseMp3Btn->setPosition({ 48.f, 20.f });
+        menu->addChild(browseMp3Btn);
+
+        auto importMp3Btn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Import MP3", "goldFont.fnt", "GJ_button_04.png", 0.45f),
             this, menu_selector(EditorSuitePopup::onLoadCustomMp3)
         );
-        loadMp3Btn->setPosition({ 52.f, 20.f });
-        menu->addChild(loadMp3Btn);
-
-        auto scanMp3Btn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Scan MP3s", "goldFont.fnt", "GJ_button_04.png", 0.46f),
-            this, menu_selector(EditorSuitePopup::onScanNextMp3)
-        );
-        scanMp3Btn->setPosition({ 152.f, 20.f });
-        menu->addChild(scanMp3Btn);
+        importMp3Btn->setPosition({ 156.f, 20.f });
+        menu->addChild(importMp3Btn);
 
         auto bpmLbl = CCLabelBMFont::create("BPM:", "goldFont.fnt");
         bpmLbl->setScale(0.5f);
@@ -2318,6 +2641,23 @@ protected:
         }
     }
 
+    void importSelectedMp3Path(std::filesystem::path const& chosenPath) {
+        g_state.customMp3Path = chosenPath.string();
+        if (m_mp3Input) m_mp3Input->setString(chosenPath.filename().string());
+
+        if (m_editorUI && m_editorUI->m_editorLayer) {
+            EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, true);
+            if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
+
+            int total = std::clamp(static_cast<int>(std::round(g_songData.durationSec)), 4, 1800);
+            g_state.lengthMin = total / 60;
+            g_state.lengthSec = total % 60;
+            if (m_minInput) m_minInput->setString(fmt::format("{}", g_state.lengthMin));
+            if (m_secInput) m_secInput->setString(fmt::format("{:02d}", g_state.lengthSec));
+            refreshAllLabels();
+        }
+    }
+
     void onSelectTab(CCObject* sender) {
         if (!sender) return;
         syncInputsToState();
@@ -2334,10 +2674,18 @@ protected:
         }
     }
 
+    void onBrowseMp3Files(CCObject*) {
+        if (auto* browser = Mp3BrowserPopup::create([this](std::filesystem::path const& chosen) {
+            this->importSelectedMp3Path(chosen);
+        })) {
+            browser->show();
+        }
+    }
+
     void onLoadCustomMp3(CCObject*) {
         syncInputsToState();
         if (g_state.customMp3Path.empty()) {
-            Notification::create("Type an .mp3 filename or path, or click Scan MP3s!", NotificationIcon::Warning)->show();
+            onBrowseMp3Files(nullptr);
             return;
         }
         std::filesystem::path found;
@@ -2345,32 +2693,7 @@ protected:
             Notification::create(fmt::format("MP3 not found: {}", g_state.customMp3Path), NotificationIcon::Warning)->show();
             return;
         }
-        g_state.customMp3Path = found.string();
-        if (m_mp3Input) m_mp3Input->setString(found.filename().string());
-
-        if (m_editorUI && m_editorUI->m_editorLayer) {
-            EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, true);
-            if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
-            refreshAllLabels();
-        }
-    }
-
-    void onScanNextMp3(CCObject*) {
-        auto files = EditorSuiteEngine::findAvailableMp3Files();
-        if (files.empty()) {
-            Notification::create("No .mp3 files found in GD, Downloads, or Music folders.", NotificationIcon::Warning)->show();
-            return;
-        }
-        int idx = g_state.scannedMp3Index % static_cast<int>(files.size());
-        g_state.scannedMp3Index++;
-        g_state.customMp3Path = files[idx].string();
-        if (m_mp3Input) m_mp3Input->setString(files[idx].filename().string());
-
-        if (m_editorUI && m_editorUI->m_editorLayer) {
-            EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, true);
-            if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
-            refreshAllLabels();
-        }
+        importSelectedMp3Path(found);
     }
 
     void onUseFullSongLength(CCObject*) {
