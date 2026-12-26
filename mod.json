@@ -8,9 +8,9 @@
 	},
 	"id": "dev.custom.editor-suite",
 	"name": "Editor Suite",
-	"version": "v4.0.0",
+	"version": "v5.0.0",
 	"developer": "CustomDev",
-	"description": "Song-Synced GD 2.2091 Editor Suite: BPM/Guideline sync, typable length, mode toggles (disable Dual), all speed portals + Mini portal, sloped corridors, saw-free 4-layer deco, Start Pos toggle, AI Verifier, and 8x8 Custom Song-Synced Drawing Canvas.",
+	"description": "GD 2.2091 Creator Suite: FMOD Newgrounds & Official Song Audio Analyzer, Minutes+Seconds length, 1,000-to-Unlimited object budget, bug-free player-level gameplay, custom groundwork, air & parallax BG deco, lil signs, RobTop Clubstep monsters, and song-synced 8x8 custom drawings.",
 	"dependencies": {
 		"geode.node-ids": ">=1.20.0"
 	},
@@ -24,22 +24,22 @@
 		},
 		"quick-gameplay-bind": {
 			"type": "keybind",
-			"name": "Quick Generate Song-Synced Gameplay",
-			"description": "Generates song-synced gameplay using your active toggles and typable length.",
+			"name": "Quick Generate Player-Level Run",
+			"description": "Generates song-synced player-level gameplay with groundwork, air deco, and signs.",
 			"default": ["Alt+G"],
 			"category": "editor"
 		},
-		"watch-verify-bind": {
+		"analyze-song-bind": {
 			"type": "keybind",
-			"name": "Watch AI Verify Level",
-			"description": "Launches Editor Playtest with the live AI Verifier playing the level.",
-			"default": ["Alt+V"],
+			"name": "Analyze Song Audio (BPM & Drop)",
+			"description": "Analyzes the level's Newgrounds or official song waveform to detect BPM, beats, and drops.",
+			"default": ["Alt+A"],
 			"category": "editor"
 		},
 		"quick-deco-bind": {
 			"type": "keybind",
-			"name": "Quick Saw-Free Block Deco",
-			"description": "Applies saw-free 4-layer deco and song-synced Color/Pulse triggers to selected blocks.",
+			"name": "Quick Saw-Free Ground & Block Deco",
+			"description": "Applies saw-free multi-layer groundwork and block deco to selected blocks.",
 			"default": ["Alt+D"],
 			"category": "editor"
 		},
