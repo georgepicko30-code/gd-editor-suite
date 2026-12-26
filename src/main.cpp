@@ -9,8 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
+#include <cstdint>
 #include <random>
 #include <sstream>
 #include <string>
@@ -283,6 +282,9 @@ namespace EditorSuiteEngine {
         return std::round(v / 30.f) * 30.f;
     }
 
+    // ========================================================================
+    // CROSS-PLATFORM SONG ANALYZER (WINDOWS + ANDROID64 + ANDROID32)
+    // ========================================================================
     bool analyzeLevelSongAudio(LevelEditorLayer* lel, bool showToast) {
         g_songData.beatTimes.clear();
         g_songData.beatEnergies.clear();
@@ -293,159 +295,151 @@ namespace EditorSuiteEngine {
         int songID = 0;
         if (lel && lel->m_levelSettings) {
             songID = lel->m_levelSettings->m_songID;
-            if (songID > 0) {
-                audioPath = std::string(MusicDownloadManager::sharedState()->pathForSong(songID));
-                g_songData.songTitle = fmt::format("NG Song #{}", songID);
-            } else {
+            if (lel->m_level) {
+                audioPath = std::string(lel->m_level->getAudioFileName());
+            }
+            if (audioPath.empty()) {
                 int track = lel->m_levelSettings->m_audioTrack;
-                auto fileName = std::string(LevelTools::getAudioFileName(track));
-                audioPath = std::string(CCFileUtils::sharedFileUtils()->fullPathForFilename(fileName.c_str(), false));
-                g_songData.songTitle = fileName;
+                audioPath = std::string(LevelTools::getAudioFileName(track));
+            }
+            g_songData.songTitle = (songID > 0)
+                ? fmt::format("NG Song #{}", songID)
+                : audioPath;
+        }
+
+        // Query exact track length via FMOD_OPENONLY (supported on both Windows & Android)
+        unsigned int lenMs = 0;
+        auto* engine = FMODAudioEngine::sharedEngine();
+        if (engine && engine->m_system && !audioPath.empty()) {
+            std::string resolvedPath = std::string(
+                CCFileUtils::sharedFileUtils()->fullPathForFilename(audioPath.c_str(), false)
+            );
+            FMOD::Sound* sound = nullptr;
+            if (engine->m_system->createSound(resolvedPath.c_str(), FMOD_OPENONLY, nullptr, &sound) == FMOD_OK && sound) {
+                sound->getLength(&lenMs, FMOD_TIMEUNIT_MS);
+                sound->release();
             }
         }
 
-        auto* engine = FMODAudioEngine::sharedEngine();
-        if (engine && engine->m_system && !audioPath.empty()) {
-            FMOD::Sound* sound = nullptr;
-            FMOD_RESULT res = engine->m_system->createSound(
-                audioPath.c_str(),
-                FMOD_CREATESAMPLE | FMOD_OPENONLY,
-                nullptr,
-                &sound
-            );
+        if (lenMs > 1000) {
+            g_songData.durationSec = static_cast<float>(lenMs) / 1000.f;
+        }
 
-            if (res == FMOD_OK && sound) {
-                unsigned int lenMs = 0;
-                unsigned int pcmBytes = 0;
-                int channels = 2;
-                int bits = 16;
-                float sampleRate = 44100.f;
-                FMOD_SOUND_TYPE sType;
-                FMOD_SOUND_FORMAT sFmt;
+        // Read audio stream bytes via Cocos2d-x FileUtils (works for NG storage & Android APK assets)
+        if (!audioPath.empty()) {
+            unsigned long fileSize = 0;
+            unsigned char* fileBytes = CCFileUtils::sharedFileUtils()->getFileData(audioPath.c_str(), "rb", &fileSize);
 
-                sound->getLength(&lenMs, FMOD_TIMEUNIT_MS);
-                sound->getLength(&pcmBytes, FMOD_TIMEUNIT_PCMBYTES);
-                sound->getFormat(&sType, &sFmt, &channels, &bits);
-                sound->getDefaults(&sampleRate, nullptr);
+            if (fileBytes && fileSize > 4096) {
+                if (g_songData.durationSec <= 1.f) {
+                    g_songData.durationSec = std::clamp(static_cast<float>(fileSize) / 24000.f, 15.f, 600.f);
+                }
 
-                if (lenMs > 1000 && pcmBytes > 0 && channels > 0 && sampleRate > 8000.f) {
-                    g_songData.durationSec = static_cast<float>(lenMs) / 1000.f;
+                // Divide song into 25ms windows (40 windows/sec) and compute acoustic energy flux
+                size_t numWindows = std::clamp<size_t>(
+                    static_cast<size_t>(g_songData.durationSec * 40.f),
+                    160,
+                    24000
+                );
+                size_t bytesPerWin = std::max<size_t>(16, static_cast<size_t>(fileSize) / numWindows);
 
-                    void* ptr1 = nullptr;
-                    void* ptr2 = nullptr;
-                    unsigned int len1 = 0;
-                    unsigned int len2 = 0;
+                std::vector<float> env(numWindows, 0.f);
+                float maxEnv = 0.0001f;
 
-                    if (sound->lock(0, pcmBytes, &ptr1, &ptr2, &len1, &len2) == FMOD_OK && ptr1 && len1 > 0) {
-                        int bytesPerSample = std::max(1, bits / 8);
-                        int frameBytes = bytesPerSample * channels;
-                        size_t totalFrames = len1 / static_cast<size_t>(frameBytes);
+                for (size_t w = 0; w < numWindows; ++w) {
+                    size_t startB = w * bytesPerWin;
+                    size_t endB = std::min<size_t>(fileSize, startB + bytesPerWin);
+                    double acc = 0.0;
+                    size_t count = 0;
+                    for (size_t b = startB + 1; b < endB; b += 2) {
+                        int diff = std::abs(static_cast<int>(fileBytes[b]) - static_cast<int>(fileBytes[b - 1]));
+                        float norm = static_cast<float>(diff) / 255.f;
+                        acc += static_cast<double>(norm * norm);
+                        ++count;
+                    }
+                    float rms = (count > 0) ? static_cast<float>(std::sqrt(acc / count)) : 0.f;
+                    env[w] = rms;
+                    maxEnv = std::max(maxEnv, rms);
+                }
 
-                        size_t winFrames = std::max<size_t>(256, static_cast<size_t>(sampleRate * 0.025f));
-                        size_t numWindows = totalFrames / winFrames;
+                delete[] fileBytes;
+                fileBytes = nullptr;
 
-                        std::vector<float> env(numWindows, 0.f);
-                        float maxEnv = 0.0001f;
-                        const uint8_t* raw = static_cast<const uint8_t*>(ptr1);
+                for (size_t w = 0; w < numWindows; ++w) {
+                    env[w] /= maxEnv;
+                }
 
-                        for (size_t w = 0; w < numWindows; ++w) {
-                            double sumSq = 0.0;
-                            size_t baseFrame = w * winFrames;
-                            for (size_t f = 0; f < winFrames; f += 2) {
-                                size_t byteOff = (baseFrame + f) * static_cast<size_t>(frameBytes);
-                                if (byteOff + 1 >= len1) break;
-                                float mono = 0.f;
-                                if (bits == 16) {
-                                    int16_t s = 0;
-                                    std::memcpy(&s, raw + byteOff, sizeof(int16_t));
-                                    mono = static_cast<float>(s) / 32768.f;
-                                } else if (bits == 32 && sFmt == FMOD_SOUND_FORMAT_PCMFLOAT) {
-                                    if (byteOff + 3 < len1) {
-                                        std::memcpy(&mono, raw + byteOff, sizeof(float));
-                                    }
-                                } else {
-                                    mono = (static_cast<int>(raw[byteOff]) - 128) / 128.f;
-                                }
-                                sumSq += static_cast<double>(mono * mono);
-                            }
-                            float rms = static_cast<float>(std::sqrt(sumSq / std::max<size_t>(1, winFrames / 2)));
-                            env[w] = rms;
-                            maxEnv = std::max(maxEnv, rms);
-                        }
+                for (int b = 0; b < 16; ++b) {
+                    size_t startW = (numWindows * b) / 16;
+                    size_t endW = std::min(numWindows, (numWindows * (b + 1)) / 16);
+                    float avg = 0.f;
+                    for (size_t w = startW; w < endW; ++w) avg += env[w];
+                    g_songData.bandPeaks[b] = (endW > startW)
+                        ? std::clamp((avg / (endW - startW)) * 1.4f, 0.25f, 1.0f)
+                        : 0.5f;
+                }
 
-                        sound->unlock(ptr1, ptr2, len1, len2);
+                std::vector<float> flux(numWindows, 0.f);
+                for (size_t w = 1; w < numWindows; ++w) {
+                    flux[w] = std::max(0.f, env[w] - env[w - 1]);
+                }
 
-                        for (size_t w = 0; w < numWindows; ++w) {
-                            env[w] /= maxEnv;
-                        }
-                        for (int b = 0; b < 16; ++b) {
-                            size_t startW = (numWindows * b) / 16;
-                            size_t endW = std::min(numWindows, (numWindows * (b + 1)) / 16);
-                            float avg = 0.f;
-                            for (size_t w = startW; w < endW; ++w) avg += env[w];
-                            g_songData.bandPeaks[b] = (endW > startW) ? std::clamp((avg / (endW - startW)) * 1.4f, 0.25f, 1.0f) : 0.5f;
-                        }
-
-                        std::vector<float> flux(numWindows, 0.f);
-                        for (size_t w = 1; w < numWindows; ++w) {
-                            flux[w] = std::max(0.f, env[w] - env[w - 1]);
-                        }
-
-                        float bestBPM = 130.f;
-                        double bestScore = -1.0;
-                        size_t scanLimit = std::min<size_t>(numWindows, 2400);
-                        for (int candBPM = 75; candBPM <= 195; ++candBPM) {
-                            int lag = static_cast<int>(std::round((60.f / static_cast<float>(candBPM)) * 40.f));
-                            if (lag <= 4 || static_cast<size_t>(lag) >= scanLimit) continue;
-                            double score = 0.0;
-                            for (size_t w = 0; w + lag < scanLimit; ++w) {
-                                score += static_cast<double>(flux[w] * flux[w + lag]);
-                            }
-                            if (score > bestScore) {
-                                bestScore = score;
-                                bestBPM = static_cast<float>(candBPM);
-                            }
-                        }
-
-                        g_songData.detectedBPM = bestBPM;
-                        g_state.bpm = bestBPM;
-
-                        float bestDropScore = 0.f;
-                        float dropTime = std::min(15.f, g_songData.durationSec * 0.25f);
-                        for (size_t w = 160; w + 80 < numWindows; ++w) {
-                            float before = 0.f, after = 0.f;
-                            for (size_t k = 1; k <= 40; ++k) {
-                                before += env[w - k];
-                                after += env[w + k];
-                            }
-                            float jump = (after - before) / 40.f;
-                            if (jump > bestDropScore) {
-                                bestDropScore = jump;
-                                dropTime = static_cast<float>(w) * 0.025f;
-                            }
-                        }
-                        g_songData.dropTimeSec = dropTime;
-
-                        float beatPeriod = 60.f / bestBPM;
-                        for (float t = 0.f; t <= g_songData.durationSec; t += beatPeriod) {
-                            size_t centerW = static_cast<size_t>(t * 40.f);
-                            size_t bestW = centerW;
-                            float peakE = (centerW < env.size()) ? env[centerW] : 0.5f;
-                            for (int off = -2; off <= 2; ++off) {
-                                int cw = static_cast<int>(centerW) + off;
-                                if (cw >= 0 && static_cast<size_t>(cw) < flux.size() && flux[cw] > 0.12f) {
-                                    bestW = static_cast<size_t>(cw);
-                                    peakE = std::max(peakE, env[bestW]);
-                                }
-                            }
-                            g_songData.beatTimes.push_back(static_cast<float>(bestW) * 0.025f);
-                            g_songData.beatEnergies.push_back(std::clamp(peakE, 0.2f, 1.0f));
-                        }
-
-                        g_songData.analyzedFromAudio = true;
+                // Autocorrelation BPM detector (75..195 BPM)
+                float bestBPM = 130.f;
+                double bestScore = -1.0;
+                size_t scanLimit = std::min<size_t>(numWindows, 2400);
+                for (int candBPM = 75; candBPM <= 195; ++candBPM) {
+                    int lag = static_cast<int>(std::round((60.f / static_cast<float>(candBPM)) * 40.f));
+                    if (lag <= 4 || static_cast<size_t>(lag) >= scanLimit) continue;
+                    double score = 0.0;
+                    for (size_t w = 0; w + lag < scanLimit; ++w) {
+                        score += static_cast<double>(flux[w] * flux[w + lag]);
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestBPM = static_cast<float>(candBPM);
                     }
                 }
-                sound->release();
+
+                g_songData.detectedBPM = bestBPM;
+                g_state.bpm = bestBPM;
+
+                // Locate Beat Drop (strongest sustained energy surge after 4s)
+                float bestDropScore = 0.f;
+                float dropTime = std::min(15.f, g_songData.durationSec * 0.25f);
+                for (size_t w = 160; w + 80 < numWindows; ++w) {
+                    float before = 0.f, after = 0.f;
+                    for (size_t k = 1; k <= 40; ++k) {
+                        before += env[w - k];
+                        after += env[w + k];
+                    }
+                    float jump = (after - before) / 40.f;
+                    if (jump > bestDropScore) {
+                        bestDropScore = jump;
+                        dropTime = static_cast<float>(w) * 0.025f;
+                    }
+                }
+                g_songData.dropTimeSec = dropTime;
+
+                float beatPeriod = 60.f / bestBPM;
+                for (float t = 0.f; t <= g_songData.durationSec; t += beatPeriod) {
+                    size_t centerW = static_cast<size_t>(t * 40.f);
+                    size_t bestW = centerW;
+                    float peakE = (centerW < env.size()) ? env[centerW] : 0.5f;
+                    for (int off = -2; off <= 2; ++off) {
+                        int cw = static_cast<int>(centerW) + off;
+                        if (cw >= 0 && static_cast<size_t>(cw) < flux.size() && flux[cw] > 0.08f) {
+                            bestW = static_cast<size_t>(cw);
+                            peakE = std::max(peakE, env[bestW]);
+                        }
+                    }
+                    g_songData.beatTimes.push_back(static_cast<float>(bestW) * 0.025f);
+                    g_songData.beatEnergies.push_back(std::clamp(peakE, 0.25f, 1.0f));
+                }
+
+                g_songData.analyzedFromAudio = true;
+            } else if (fileBytes) {
+                delete[] fileBytes;
             }
         }
 
@@ -454,7 +448,9 @@ namespace EditorSuiteEngine {
             float period = 60.f / bpm;
             float offset = (lel && lel->m_levelSettings) ? lel->m_levelSettings->m_songOffset : 0.f;
             g_songData.detectedBPM = bpm;
-            g_songData.durationSec = std::max(30.f, getRequestedTotalSeconds());
+            if (g_songData.durationSec <= 1.f) {
+                g_songData.durationSec = std::max(30.f, getRequestedTotalSeconds());
+            }
             g_songData.dropTimeSec = std::min(12.f, g_songData.durationSec * 0.3f);
 
             if (lel && lel->m_levelSettings && !std::string(lel->m_levelSettings->m_guidelineString).empty()) {
@@ -463,7 +459,7 @@ namespace EditorSuiteEngine {
                 int idx = 0;
                 while (std::getline(ss, tok, '~')) {
                     if (idx % 2 == 0 && !tok.empty()) {
-                        float t = std::strtof(tok.c_str(), nullptr);
+                        float t = geode::utils::numFromString<float>(tok).unwrapOr(0.f);
                         g_songData.beatTimes.push_back(t);
                         g_songData.beatEnergies.push_back(0.85f);
                     }
@@ -483,7 +479,7 @@ namespace EditorSuiteEngine {
         if (showToast) {
             Notification::create(
                 fmt::format("{}: {:.0f} BPM | Drop @ {:.1f}s ({} beats)",
-                    g_songData.analyzedFromAudio ? "Audio Analyzed" : "BPM Synced",
+                    g_songData.analyzedFromAudio ? "Song Analyzed" : "BPM Synced",
                     g_songData.detectedBPM,
                     g_songData.dropTimeSec,
                     g_songData.beatTimes.size()
@@ -1505,23 +1501,23 @@ protected:
 
     void syncInputsToState() {
         if (m_minInput) {
-            int m = static_cast<int>(std::strtol(m_minInput->getString().c_str(), nullptr, 10));
+            int m = geode::utils::numFromString<int>(m_minInput->getString()).unwrapOr(g_state.lengthMin);
             g_state.lengthMin = std::clamp(m, 0, 15);
         }
         if (m_secInput) {
-            int s = static_cast<int>(std::strtol(m_secInput->getString().c_str(), nullptr, 10));
+            int s = geode::utils::numFromString<int>(m_secInput->getString()).unwrapOr(g_state.lengthSec);
             g_state.lengthSec = std::clamp(s, 0, 59);
         }
         if (m_bpmInput) {
-            float b = std::strtof(m_bpmInput->getString().c_str(), nullptr);
+            float b = geode::utils::numFromString<float>(m_bpmInput->getString()).unwrapOr(g_state.bpm);
             if (b >= 40.f && b <= 320.f) g_state.bpm = b;
         }
         if (m_objBudgetInput) {
-            int obj = static_cast<int>(std::strtol(m_objBudgetInput->getString().c_str(), nullptr, 10));
+            int obj = geode::utils::numFromString<int>(m_objBudgetInput->getString()).unwrapOr(g_state.maxObjects);
             if (obj >= 1000) g_state.maxObjects = std::clamp(obj, 1000, 999999);
         }
         if (m_signTextInput) {
-            auto s = m_signTextInput->getString();
+            auto s = std::string(m_signTextInput->getString());
             if (!s.empty()) g_state.customSignText = s;
         }
     }
