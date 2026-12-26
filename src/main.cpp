@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -79,7 +80,7 @@ struct SongAnalysisData {
     bool analyzedFromAudio = false;
     std::string songTitle = "Unanalyzed (Using BPM)";
     float detectedBPM = 130.f;
-    float durationSec = 60.f;
+    double durationSec = 60.0;
     float dropTimeSec = 15.f;
     std::vector<float> beatTimes;
     std::vector<float> beatEnergies;
@@ -93,8 +94,10 @@ struct SuiteState {
     int lengthSec = 30;
     float bpm = 130.f;
     bool songSync = true;
+    std::string customMp3Path = "";
+    int scannedMp3Index = 0;
 
-    int maxObjects = 5000;
+    int maxObjects = 25000;
     bool unlimitedObjects = false;
 
     SpeedMode speedMode = SpeedMode::SongAuto;
@@ -165,11 +168,29 @@ namespace EditorSuiteEngine {
         return out;
     }
 
-    float getRequestedTotalSeconds() {
-        int m = std::clamp(g_state.lengthMin, 0, 15);
+    std::string trimString(std::string s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '"' || s.front() == '\'' || s.front() == '\t')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '"' || s.back() == '\'' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        return s;
+    }
+
+    std::string toLowerAscii(std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    }
+
+    double getRequestedTotalSeconds() {
+        int m = std::clamp(g_state.lengthMin, 0, 30);
         int s = std::clamp(g_state.lengthSec, 0, 59);
-        float total = static_cast<float>(m * 60 + s);
-        return std::max(4.f, total);
+        double total = static_cast<double>(m * 60 + s);
+        return std::max(1.0, total);
+    }
+
+    std::string formatMinutesSeconds(double totalSec) {
+        int rounded = std::max(0, static_cast<int>(std::round(totalSec)));
+        return fmt::format("{}:{:02d}", rounded / 60, rounded % 60);
     }
 
     const char* getSpeedName(SpeedMode sm) {
@@ -196,16 +217,16 @@ namespace EditorSuiteEngine {
         return 201;
     }
 
-    float getSpeedUnitsPerSec(SpeedMode sm) {
+    double getSpeedUnitsPerSec(SpeedMode sm) {
         switch (sm) {
-            case SpeedMode::Speed05x: return 251.16f;
-            case SpeedMode::Speed1x:  return 311.58f;
-            case SpeedMode::Speed2x:  return 387.42f;
-            case SpeedMode::Speed3x:  return 468.00f;
-            case SpeedMode::Speed4x:  return 576.00f;
-            case SpeedMode::SongAuto: return 311.58f;
+            case SpeedMode::Speed05x: return 251.16;
+            case SpeedMode::Speed1x:  return 311.58;
+            case SpeedMode::Speed2x:  return 387.42;
+            case SpeedMode::Speed3x:  return 468.00;
+            case SpeedMode::Speed4x:  return 576.00;
+            case SpeedMode::SongAuto: return 311.58;
         }
-        return 311.58f;
+        return 311.58;
     }
 
     const char* getSizeName(SizeMode sz) {
@@ -284,15 +305,293 @@ namespace EditorSuiteEngine {
     }
 
     // ========================================================================
-    // 100% PORTABLE SONG ANALYZER (WINDOWS + ANDROID64 + ANDROID32)
+    // MP3 FILE DISCOVERY & MPEG FRAME + ID3V2 AUDIO ANALYZER
     // ========================================================================
-    bool analyzeLevelSongAudio(LevelEditorLayer* lel, bool showToast) {
+    std::vector<std::filesystem::path> getCommonSearchDirs() {
+        std::vector<std::filesystem::path> dirs;
+        auto addUnique = [&](std::filesystem::path const& p) {
+            if (p.empty()) return;
+            std::error_code ec;
+            if (std::filesystem::exists(p, ec) && std::filesystem::is_directory(p, ec)) {
+                for (auto const& existing : dirs) {
+                    if (existing == p) return;
+                }
+                dirs.push_back(p);
+            }
+        };
+
+        if (auto* fu = CCFileUtils::sharedFileUtils()) {
+            std::filesystem::path wDir(std::string(fu->getWritablePath()));
+            addUnique(wDir);
+            addUnique(wDir / "songs");
+        }
+        addUnique(geode::dirs::getSaveDir());
+        addUnique(geode::dirs::getSaveDir() / "songs");
+        addUnique(geode::dirs::getGameDir());
+        addUnique(geode::dirs::getGameDir() / "Resources");
+        addUnique(geode::dirs::getGameDir() / "songs");
+
+#ifdef _WIN32
+        if (const char* userProf = std::getenv("USERPROFILE")) {
+            std::filesystem::path home(userProf);
+            addUnique(home / "Downloads");
+            addUnique(home / "Music");
+            addUnique(home / "Desktop");
+        }
+#else
+        addUnique("/sdcard/Download");
+        addUnique("/sdcard/Downloads");
+        addUnique("/sdcard/Music");
+        addUnique("/storage/emulated/0/Download");
+        addUnique("/storage/emulated/0/Music");
+#endif
+        return dirs;
+    }
+
+    std::vector<std::filesystem::path> findAvailableMp3Files() {
+        std::vector<std::filesystem::path> found;
+        std::error_code ec;
+        for (auto const& dir : getCommonSearchDirs()) {
+            for (auto const& entry : std::filesystem::directory_iterator(dir, ec)) {
+                if (ec) break;
+                if (!entry.is_regular_file(ec)) continue;
+                std::string ext = toLowerAscii(entry.path().extension().string());
+                if (ext == ".mp3" || ext == ".ogg") {
+                    found.push_back(entry.path());
+                    if (found.size() >= 64) return found;
+                }
+            }
+        }
+        return found;
+    }
+
+    bool resolveMp3InputPath(std::string const& rawInput, std::filesystem::path& outPath) {
+        std::string cleaned = trimString(rawInput);
+        if (cleaned.empty()) return false;
+
+        std::error_code ec;
+        std::filesystem::path direct(cleaned);
+        if (std::filesystem::exists(direct, ec) && std::filesystem::is_regular_file(direct, ec)) {
+            outPath = direct;
+            return true;
+        }
+
+        std::vector<std::string> names = { cleaned };
+        if (toLowerAscii(direct.extension().string()) != ".mp3") {
+            names.push_back(cleaned + ".mp3");
+        }
+
+        for (auto const& dir : getCommonSearchDirs()) {
+            for (auto const& nm : names) {
+                std::filesystem::path cand = dir / nm;
+                if (std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec)) {
+                    outPath = cand;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool readFileBytes(std::filesystem::path const& path, std::vector<uint8_t>& outBytes) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) return false;
+        auto sz = ifs.tellg();
+        if (sz <= 1024) return false;
+        outBytes.resize(static_cast<size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(outBytes.data()), sz);
+        return true;
+    }
+
+    // Parse MPEG Audio (MP3) frames to get exact duration (seconds) + frame-level energy envelope
+    bool parseMp3FramesAndEnvelope(
+        std::vector<uint8_t> const& data,
+        double& outDurationSec,
+        std::string& outEmbeddedTitle,
+        std::vector<float>& outEnv40Hz
+    ) {
+        size_t pos = 0;
+        size_t n = data.size();
+
+        // Parse ID3v2 header & optional TIT2 title
+        if (n >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') {
+            uint32_t tagSize =
+                ((static_cast<uint32_t>(data[6] & 0x7F)) << 21) |
+                ((static_cast<uint32_t>(data[7] & 0x7F)) << 14) |
+                ((static_cast<uint32_t>(data[8] & 0x7F)) << 7) |
+                (static_cast<uint32_t>(data[9] & 0x7F));
+            size_t tagEnd = std::min<size_t>(n, 10 + static_cast<size_t>(tagSize));
+
+            size_t fpos = 10;
+            while (fpos + 10 < tagEnd) {
+                if (data[fpos] == 0) break;
+                std::string frameId(reinterpret_cast<const char*>(&data[fpos]), 4);
+                uint32_t fsize =
+                    (static_cast<uint32_t>(data[fpos + 4]) << 24) |
+                    (static_cast<uint32_t>(data[fpos + 5]) << 16) |
+                    (static_cast<uint32_t>(data[fpos + 6]) << 8) |
+                    static_cast<uint32_t>(data[fpos + 7]);
+                if (fsize == 0 || fpos + 10 + fsize > tagEnd) break;
+                if (frameId == "TIT2" && fsize > 1) {
+                    uint8_t enc = data[fpos + 10];
+                    if (enc == 0 || enc == 3) {
+                        std::string t(reinterpret_cast<const char*>(&data[fpos + 11]), fsize - 1);
+                        t = trimString(t);
+                        if (!t.empty()) outEmbeddedTitle = t;
+                    }
+                }
+                fpos += 10 + static_cast<size_t>(fsize);
+            }
+            pos = tagEnd;
+        }
+
+        static constexpr int kBitratesV1L3[16] = {
+            0, 32000, 40000, 48000, 56000, 64000, 80000, 96000,
+            112000, 128000, 160000, 192000, 224000, 256000, 320000, 0
+        };
+        static constexpr int kBitratesV2L3[16] = {
+            0, 8000, 16000, 24000, 32000, 40000, 48000, 56000,
+            64000, 80000, 96000, 112000, 128000, 144000, 160000, 0
+        };
+        static constexpr int kSampleRates[4][4] = {
+            { 11025, 12000, 8000,  0 }, // MPEG 2.5
+            { 0,     0,     0,     0 }, // reserved
+            { 22050, 24000, 16000, 0 }, // MPEG 2
+            { 44100, 48000, 32000, 0 }  // MPEG 1
+        };
+
+        double totalSec = 0.0;
+        int validFrames = 0;
+
+        struct RawFrameSample {
+            double timeSec;
+            float energy;
+        };
+        std::vector<RawFrameSample> frameSamples;
+        frameSamples.reserve(16000);
+
+        while (pos + 4 <= n) {
+            if (data[pos] != 0xFF || (data[pos + 1] & 0xE0) != 0xE0) {
+                ++pos;
+                continue;
+            }
+
+            int versionBits = (data[pos + 1] >> 3) & 0x03;
+            int layerBits   = (data[pos + 1] >> 1) & 0x03;
+            int bitrateIdx  = (data[pos + 2] >> 4) & 0x0F;
+            int srIdx       = (data[pos + 2] >> 2) & 0x03;
+            int padding     = (data[pos + 2] >> 1) & 0x01;
+            int channelMode = (data[pos + 3] >> 6) & 0x03;
+
+            if (versionBits == 1 || layerBits == 0 || bitrateIdx == 0 || bitrateIdx == 15 || srIdx == 3) {
+                ++pos;
+                continue;
+            }
+
+            int sampleRate = kSampleRates[versionBits][srIdx];
+            int bitrate = (versionBits == 3) ? kBitratesV1L3[bitrateIdx] : kBitratesV2L3[bitrateIdx];
+            if (sampleRate <= 0 || bitrate <= 0) {
+                ++pos;
+                continue;
+            }
+
+            int samplesPerFrame = (layerBits == 3) ? 384 : ((versionBits == 3) ? 1152 : 576);
+            size_t frameLen = (layerBits == 3)
+                ? static_cast<size_t>((12 * bitrate / sampleRate + padding) * 4)
+                : static_cast<size_t>((samplesPerFrame / 8) * bitrate / sampleRate + padding);
+
+            if (frameLen < 8 || pos + frameLen > n) {
+                ++pos;
+                continue;
+            }
+
+            // Skip Xing / Info VBR metadata header frame so it isn't counted as audio
+            bool isVbrHeader = false;
+            size_t sideInfoOffset = (versionBits == 3)
+                ? ((channelMode == 3) ? 21 : 36)
+                : ((channelMode == 3) ? 13 : 21);
+            if (pos + sideInfoOffset + 4 <= pos + frameLen) {
+                const uint8_t* tag = &data[pos + sideInfoOffset];
+                if ((tag[0] == 'X' && tag[1] == 'i' && tag[2] == 'n' && tag[3] == 'g') ||
+                    (tag[0] == 'I' && tag[1] == 'n' && tag[2] == 'f' && tag[3] == 'o')) {
+                    isVbrHeader = true;
+                }
+            }
+
+            if (!isVbrHeader) {
+                double frameDur = static_cast<double>(samplesPerFrame) / static_cast<double>(sampleRate);
+
+                // Extract perceptual energy from MP3 Layer III side-info global_gain + payload variance
+                float gainEnergy = 0.5f;
+                size_t hdrEnd = pos + 4 + ((data[pos + 1] & 0x01) == 0 ? 2 : 0);
+                if (layerBits == 1 && hdrEnd + 6 < pos + frameLen) {
+                    // Read global_gain bits from Layer III side info (logarithmic dB loudness)
+                    uint32_t bits =
+                        (static_cast<uint32_t>(data[hdrEnd + 2]) << 16) |
+                        (static_cast<uint32_t>(data[hdrEnd + 3]) << 8) |
+                        static_cast<uint32_t>(data[hdrEnd + 4]);
+                    int globalGain = (versionBits == 3) ? ((bits >> 13) & 0xFF) : ((bits >> 15) & 0xFF);
+                    gainEnergy = static_cast<float>(globalGain) / 255.f;
+                }
+
+                double diffAcc = 0.0;
+                size_t count = 0;
+                for (size_t b = hdrEnd + 1; b < pos + frameLen; b += 2) {
+                    int d = std::abs(static_cast<int>(data[b]) - static_cast<int>(data[b - 1]));
+                    float fn = static_cast<float>(d) / 255.f;
+                    diffAcc += static_cast<double>(fn * fn);
+                    ++count;
+                }
+                float rms = (count > 0) ? static_cast<float>(std::sqrt(diffAcc / count)) : 0.f;
+                float combinedEnergy = gainEnergy * 0.65f + rms * 0.35f;
+
+                frameSamples.push_back({ totalSec, combinedEnergy });
+                totalSec += frameDur;
+                ++validFrames;
+            }
+
+            pos += frameLen;
+        }
+
+        if (validFrames < 20 || totalSec < 2.0) return false;
+
+        outDurationSec = totalSec;
+
+        // Resample frame energies onto a uniform 40 Hz (25ms) timeline
+        size_t numWin = std::clamp<size_t>(static_cast<size_t>(std::ceil(totalSec * 40.0)), 80, 48000);
+        outEnv40Hz.assign(numWin, 0.f);
+        std::vector<int> winCounts(numWin, 0);
+
+        for (auto const& fs : frameSamples) {
+            size_t w = std::min<size_t>(numWin - 1, static_cast<size_t>(fs.timeSec * 40.0));
+            outEnv40Hz[w] += fs.energy;
+            winCounts[w] += 1;
+        }
+
+        float minE = 999.f, maxE = 0.0001f;
+        for (size_t w = 0; w < numWin; ++w) {
+            if (winCounts[w] > 0) outEnv40Hz[w] /= static_cast<float>(winCounts[w]);
+            else if (w > 0) outEnv40Hz[w] = outEnv40Hz[w - 1];
+            minE = std::min(minE, outEnv40Hz[w]);
+            maxE = std::max(maxE, outEnv40Hz[w]);
+        }
+
+        float spanE = std::max(0.01f, maxE - minE);
+        for (size_t w = 0; w < numWin; ++w) {
+            outEnv40Hz[w] = std::clamp((outEnv40Hz[w] - minE) / spanE, 0.f, 1.f);
+        }
+        return true;
+    }
+
+    bool analyzeLevelSongAudio(LevelEditorLayer* lel, bool showToast, bool forceCustomMp3 = false) {
         g_songData.beatTimes.clear();
         g_songData.beatEnergies.clear();
         g_songData.bandPeaks.fill(0.5f);
         g_songData.analyzedFromAudio = false;
 
         std::vector<uint8_t> audioBytes;
+        std::string sourceLabel;
         int songID = 0;
         int audioTrack = 0;
 
@@ -301,96 +600,117 @@ namespace EditorSuiteEngine {
             audioTrack = lel->m_level->m_audioTrack;
         }
 
-        auto* fileUtils = CCFileUtils::sharedFileUtils();
-        if (songID > 0 && fileUtils) {
-            g_songData.songTitle = fmt::format("NG Song #{}", songID);
-            std::filesystem::path writableDir(std::string(fileUtils->getWritablePath()));
-            std::array<std::filesystem::path, 4> candidates = {
-                writableDir / fmt::format("{}.mp3", songID),
-                writableDir / "songs" / fmt::format("{}.mp3", songID),
-                writableDir / fmt::format("{}.ogg", songID),
-                writableDir / "songs" / fmt::format("{}.ogg", songID)
-            };
-
-            std::error_code ec;
-            for (auto const& cand : candidates) {
-                if (std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec)) {
-                    std::ifstream ifs(cand, std::ios::binary | std::ios::ate);
-                    if (ifs.is_open()) {
-                        auto sz = ifs.tellg();
-                        if (sz > 4096) {
-                            audioBytes.resize(static_cast<size_t>(sz));
-                            ifs.seekg(0, std::ios::beg);
-                            ifs.read(reinterpret_cast<char*>(audioBytes.data()), sz);
-                            break;
-                        }
-                    }
-                }
-            }
-        } else if (fileUtils) {
-            std::string fileName = std::string(LevelTools::getAudioFileName(audioTrack));
-            g_songData.songTitle = fileName.empty() ? fmt::format("Track #{}", audioTrack) : fileName;
-            if (!fileName.empty()) {
-                unsigned long fileSize = 0;
-                unsigned char* rawPtr = fileUtils->getFileData(fileName.c_str(), "rb", &fileSize);
-                if (rawPtr && fileSize > 4096) {
-                    audioBytes.assign(rawPtr, rawPtr + fileSize);
-                }
-                if (rawPtr) delete[] rawPtr;
+        // 1. If user explicitly requested custom MP3, try that first
+        std::filesystem::path resolvedCustom;
+        if (forceCustomMp3 && resolveMp3InputPath(g_state.customMp3Path, resolvedCustom)) {
+            if (readFileBytes(resolvedCustom, audioBytes)) {
+                sourceLabel = resolvedCustom.filename().string();
             }
         }
 
-        if (audioBytes.size() > 4096) {
-            g_songData.durationSec = std::clamp(static_cast<float>(audioBytes.size()) / 20000.f, 15.f, 600.f);
-
-            size_t numWindows = std::clamp<size_t>(
-                static_cast<size_t>(g_songData.durationSec * 40.f),
-                160,
-                24000
-            );
-            size_t bytesPerWin = std::max<size_t>(16, audioBytes.size() / numWindows);
-
-            std::vector<float> env(numWindows, 0.f);
-            float maxEnv = 0.0001f;
-
-            for (size_t w = 0; w < numWindows; ++w) {
-                size_t startB = w * bytesPerWin;
-                size_t endB = std::min<size_t>(audioBytes.size(), startB + bytesPerWin);
-                double acc = 0.0;
-                size_t count = 0;
-                for (size_t b = startB + 1; b < endB; b += 2) {
-                    int diff = std::abs(static_cast<int>(audioBytes[b]) - static_cast<int>(audioBytes[b - 1]));
-                    float norm = static_cast<float>(diff) / 255.f;
-                    acc += static_cast<double>(norm * norm);
-                    ++count;
+        // 2. Otherwise try Newgrounds songID across all GD & Geode storage directories
+        if (audioBytes.empty() && !forceCustomMp3 && songID > 0) {
+            sourceLabel = fmt::format("NG Song #{}", songID);
+            for (auto const& dir : getCommonSearchDirs()) {
+                std::error_code ec;
+                std::array<std::filesystem::path, 2> cands = {
+                    dir / fmt::format("{}.mp3", songID),
+                    dir / fmt::format("{}.ogg", songID)
+                };
+                for (auto const& c : cands) {
+                    if (std::filesystem::exists(c, ec) && readFileBytes(c, audioBytes)) {
+                        break;
+                    }
                 }
-                float rms = (count > 0) ? static_cast<float>(std::sqrt(acc / count)) : 0.f;
-                env[w] = rms;
-                maxEnv = std::max(maxEnv, rms);
+                if (!audioBytes.empty()) break;
+            }
+        }
+
+        // 3. If NG song isn't downloaded / unavailable, fall back to custom MP3 file if set!
+        if (audioBytes.empty() && resolveMp3InputPath(g_state.customMp3Path, resolvedCustom)) {
+            if (readFileBytes(resolvedCustom, audioBytes)) {
+                sourceLabel = resolvedCustom.filename().string();
+            }
+        }
+
+        // 4. Otherwise try official level audio track from APK/Resources
+        if (audioBytes.empty() && songID <= 0) {
+            if (auto* fu = CCFileUtils::sharedFileUtils()) {
+                std::string fileName = std::string(LevelTools::getAudioFileName(audioTrack));
+                sourceLabel = fileName.empty() ? fmt::format("Track #{}", audioTrack) : fileName;
+                if (!fileName.empty()) {
+                    unsigned long fileSize = 0;
+                    unsigned char* rawPtr = fu->getFileData(fileName.c_str(), "rb", &fileSize);
+                    if (rawPtr && fileSize > 4096) {
+                        audioBytes.assign(rawPtr, rawPtr + fileSize);
+                    }
+                    if (rawPtr) delete[] rawPtr;
+                }
+            }
+        }
+
+        if (!sourceLabel.empty()) {
+            g_songData.songTitle = sourceLabel;
+        }
+
+        if (audioBytes.size() > 4096) {
+            double exactDurSec = 0.0;
+            std::string embeddedTitle;
+            std::vector<float> env;
+
+            bool parsedMp3 = parseMp3FramesAndEnvelope(audioBytes, exactDurSec, embeddedTitle, env);
+            if (parsedMp3) {
+                g_songData.durationSec = exactDurSec;
+                if (!embeddedTitle.empty()) {
+                    g_songData.songTitle = embeddedTitle;
+                }
+            } else {
+                // Fallback for OGG / non-MP3 streams
+                g_songData.durationSec = std::clamp(static_cast<double>(audioBytes.size()) / 20000.0, 15.0, 600.0);
+                size_t numWindows = std::clamp<size_t>(static_cast<size_t>(g_songData.durationSec * 40.0), 160, 24000);
+                size_t bytesPerWin = std::max<size_t>(16, audioBytes.size() / numWindows);
+                env.assign(numWindows, 0.f);
+                float maxEnv = 0.0001f;
+                for (size_t w = 0; w < numWindows; ++w) {
+                    size_t startB = w * bytesPerWin;
+                    size_t endB = std::min<size_t>(audioBytes.size(), startB + bytesPerWin);
+                    double acc = 0.0;
+                    size_t count = 0;
+                    for (size_t b = startB + 1; b < endB; b += 2) {
+                        int diff = std::abs(static_cast<int>(audioBytes[b]) - static_cast<int>(audioBytes[b - 1]));
+                        float norm = static_cast<float>(diff) / 255.f;
+                        acc += static_cast<double>(norm * norm);
+                        ++count;
+                    }
+                    env[w] = (count > 0) ? static_cast<float>(std::sqrt(acc / count)) : 0.f;
+                    maxEnv = std::max(maxEnv, env[w]);
+                }
+                for (size_t w = 0; w < numWindows; ++w) env[w] /= maxEnv;
             }
 
-            for (size_t w = 0; w < numWindows; ++w) {
-                env[w] /= maxEnv;
-            }
+            size_t numWindows = env.size();
 
+            // 16-Band Equalizer peaks
             for (int b = 0; b < 16; ++b) {
                 size_t startW = (numWindows * b) / 16;
                 size_t endW = std::min(numWindows, (numWindows * (b + 1)) / 16);
                 float avg = 0.f;
                 for (size_t w = startW; w < endW; ++w) avg += env[w];
                 g_songData.bandPeaks[b] = (endW > startW)
-                    ? std::clamp((avg / (endW - startW)) * 1.4f, 0.25f, 1.0f)
+                    ? std::clamp((avg / (endW - startW)) * 1.45f, 0.25f, 1.0f)
                     : 0.5f;
             }
 
+            // Positive onset flux
             std::vector<float> flux(numWindows, 0.f);
             for (size_t w = 1; w < numWindows; ++w) {
                 flux[w] = std::max(0.f, env[w] - env[w - 1]);
             }
 
+            // Autocorrelation BPM detector (75..195 BPM)
             float bestBPM = 130.f;
             double bestScore = -1.0;
-            size_t scanLimit = std::min<size_t>(numWindows, 2400);
+            size_t scanLimit = std::min<size_t>(numWindows, 3200);
             for (int candBPM = 75; candBPM <= 195; ++candBPM) {
                 int lag = static_cast<int>(std::round((60.f / static_cast<float>(candBPM)) * 40.f));
                 if (lag <= 4 || static_cast<size_t>(lag) >= scanLimit) continue;
@@ -407,8 +727,9 @@ namespace EditorSuiteEngine {
             g_songData.detectedBPM = bestBPM;
             g_state.bpm = bestBPM;
 
+            // Beat Drop detector
             float bestDropScore = 0.f;
-            float dropTime = std::min(15.f, g_songData.durationSec * 0.25f);
+            float dropTime = std::min(15.f, static_cast<float>(g_songData.durationSec) * 0.25f);
             for (size_t w = 160; w + 80 < numWindows; ++w) {
                 float before = 0.f, after = 0.f;
                 for (size_t k = 1; k <= 40; ++k) {
@@ -424,10 +745,10 @@ namespace EditorSuiteEngine {
             g_songData.dropTimeSec = dropTime;
 
             float beatPeriod = 60.f / bestBPM;
-            for (float t = 0.f; t <= g_songData.durationSec; t += beatPeriod) {
-                size_t centerW = static_cast<size_t>(t * 40.f);
-                size_t bestW = centerW;
-                float peakE = (centerW < env.size()) ? env[centerW] : 0.5f;
+            for (double t = 0.0; t <= g_songData.durationSec; t += beatPeriod) {
+                size_t centerW = static_cast<size_t>(t * 40.0);
+                size_t bestW = std::min(numWindows - 1, centerW);
+                float peakE = env[bestW];
                 for (int off = -2; off <= 2; ++off) {
                     int cw = static_cast<int>(centerW) + off;
                     if (cw >= 0 && static_cast<size_t>(cw) < flux.size() && flux[cw] > 0.08f) {
@@ -447,8 +768,8 @@ namespace EditorSuiteEngine {
             float period = 60.f / bpm;
             float offset = (lel && lel->m_levelSettings) ? lel->m_levelSettings->m_songOffset : 0.f;
             g_songData.detectedBPM = bpm;
-            g_songData.durationSec = std::max(30.f, getRequestedTotalSeconds());
-            g_songData.dropTimeSec = std::min(12.f, g_songData.durationSec * 0.3f);
+            g_songData.durationSec = getRequestedTotalSeconds();
+            g_songData.dropTimeSec = std::min(12.f, static_cast<float>(g_songData.durationSec) * 0.3f);
 
             if (lel && lel->m_levelSettings && !std::string(lel->m_levelSettings->m_guidelineString).empty()) {
                 std::stringstream ss(std::string(lel->m_levelSettings->m_guidelineString));
@@ -466,7 +787,7 @@ namespace EditorSuiteEngine {
             if (g_songData.beatTimes.size() < 8) {
                 g_songData.beatTimes.clear();
                 g_songData.beatEnergies.clear();
-                for (float t = std::max(0.f, offset); t <= 600.f; t += period) {
+                for (float t = std::max(0.f, offset); t <= 900.f; t += period) {
                     g_songData.beatTimes.push_back(t);
                     g_songData.beatEnergies.push_back(0.75f);
                 }
@@ -475,11 +796,11 @@ namespace EditorSuiteEngine {
 
         if (showToast) {
             Notification::create(
-                fmt::format("{}: {:.0f} BPM | Drop @ {:.1f}s ({} beats)",
-                    g_songData.analyzedFromAudio ? "Song Analyzed" : "BPM Synced",
+                fmt::format("{} ({}): {:.0f} BPM | Drop @ {:.1f}s",
+                    g_songData.analyzedFromAudio ? "Analyzed" : "BPM Sync",
+                    formatMinutesSeconds(g_songData.durationSec),
                     g_songData.detectedBPM,
-                    g_songData.dropTimeSec,
-                    g_songData.beatTimes.size()
+                    g_songData.dropTimeSec
                 ),
                 NotificationIcon::Success
             )->show();
@@ -490,8 +811,9 @@ namespace EditorSuiteEngine {
     struct BuildStream {
         std::ostringstream ss;
         int count = 0;
-        int budget = 5000;
+        int budget = 25000;
         bool unlimited = false;
+        bool compactMode = false;
 
         bool canAdd(int n = 1) const {
             return unlimited || (count + n <= budget);
@@ -507,7 +829,7 @@ namespace EditorSuiteEngine {
     void emitCustomGroundColumn(BuildStream& bs, float x, float topY, int groupID, bool addUnderTrim) {
         bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, topY, groupID), 1);
 
-        if (!bs.canAdd(3)) return;
+        if (bs.compactMode || !bs.canAdd(3)) return;
 
         int innerID = (g_state.theme == DecoTheme::CleanModern) ? 211 : 1011;
         if (topY > 45.f) {
@@ -538,7 +860,7 @@ namespace EditorSuiteEngine {
     }
 
     void emitAirAndBackgroundDeco(BuildStream& bs, float startX, float endX, float baseY, int bgGroup, int airGroup) {
-        if (!g_state.allowAirBgDeco) return;
+        if (!g_state.allowAirBgDeco || bs.compactMode) return;
 
         for (float bx = startX + 90.f; bx < endX - 90.f; bx += 240.f) {
             if (!bs.canAdd(6)) break;
@@ -614,7 +936,7 @@ namespace EditorSuiteEngine {
         for (int b = 0; b < 5; ++b) {
             emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
         }
-        if (signLabel && signLabel[0] != '\0') {
+        if (signLabel && signLabel[0] != '\0' && !bs.compactMode) {
             emitLilSign(bs, x, baseY, signLabel, groupID);
         }
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", speedPortalID, x + 30.f, baseY + 75.f, groupID), 1);
@@ -623,14 +945,14 @@ namespace EditorSuiteEngine {
         x += 150.f;
     }
 
-    void emitPlayerCube(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec, std::mt19937& rng) {
-        float endX = x + spanX;
+    // All emitters advance `x` all the way to `targetEndX` so total duration is exact!
+    void emitPlayerCube(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec, std::mt19937& rng) {
         float safeGap = snap30(std::clamp(uPerSec * 0.22f, 60.f, 150.f));
         std::uniform_int_distribution<int> patDist(0, g_state.allowOrbsPads ? 4 : 1);
 
-        while (x < endX - 240.f && bs.canAdd(12)) {
+        while (x + 240.f <= targetEndX && bs.canAdd(8)) {
             int pat = patDist(rng);
-            if (pat == 0) {
+            if (pat == 0 && x + safeGap * 3.f + 330.f <= targetEndX) {
                 emitCustomGroundColumn(bs, x, baseY, groupID, true);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, false);
                 float x1 = x + safeGap;
@@ -642,6 +964,7 @@ namespace EditorSuiteEngine {
                 x = x3 + 90.f;
             } else if (pat == 1) {
                 int blocks = static_cast<int>(safeGap / 30.f) + 4;
+                if (x + blocks * 30.f > targetEndX) break;
                 for (int b = 0; b < blocks; ++b) {
                     emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, b % 2 == 0);
                 }
@@ -650,7 +973,7 @@ namespace EditorSuiteEngine {
                     bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", x + 90.f, baseY + 30.f, groupID), 1);
                 }
                 x += blocks * 30.f;
-            } else if (pat == 2) {
+            } else if (pat == 2 && x + safeGap * 2.f + 330.f <= targetEndX) {
                 emitCustomGroundColumn(bs, x, baseY, groupID, false);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
                 bs.addRaw(fmt::format("1,35,2,{},3,{},57,{};", x + 30.f, baseY + 15.f, groupID), 1);
@@ -661,7 +984,7 @@ namespace EditorSuiteEngine {
                 float landX = platX + 120.f + safeGap;
                 for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, false);
                 x = landX + 90.f;
-            } else if (pat == 3) {
+            } else if (pat == 3 && x + 390.f <= targetEndX) {
                 emitCustomGroundColumn(bs, x, baseY, groupID, false);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
                 float dashX = x + 75.f;
@@ -675,7 +998,7 @@ namespace EditorSuiteEngine {
                 for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, b == 1);
                 bs.addRaw(fmt::format("1,1859,2,{},3,{},57,{};", landX + 15.f, baseY + 45.f, groupID), 1);
                 x = landX + 120.f;
-            } else {
+            } else if (x + safeGap + 390.f <= targetEndX) {
                 emitCustomGroundColumn(bs, x, baseY, groupID, false);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
                 float spX = x + 75.f;
@@ -683,25 +1006,33 @@ namespace EditorSuiteEngine {
                 bs.addRaw(fmt::format("1,3004,2,{},3,{},57,{};", spX, baseY + 45.f, groupID), 1);
                 for (int b = 0; b < 5; ++b) {
                     bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", spX + b * 30.f, ceilY, groupID), 1);
-                    bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,5,25,3,57,{};", spX + b * 30.f, ceilY, g_state.detailChannel, groupID), 1);
+                    if (!bs.compactMode) {
+                        bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,5,25,3,57,{};", spX + b * 30.f, ceilY, g_state.detailChannel, groupID), 1);
+                    }
                 }
                 float blueX = spX + 165.f;
                 bs.addRaw(fmt::format("1,84,2,{},3,{},57,{};", blueX, ceilY - 45.f, groupID), 1);
                 float landX = blueX + safeGap;
                 for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, false);
                 x = landX + 120.f;
+            } else {
+                break;
             }
+        }
+        // Pad cleanly to exact targetEndX
+        while (x < targetEndX - 1.f && bs.canAdd(1)) {
+            emitCustomGroundColumn(bs, x, baseY, groupID, false);
+            x += 30.f;
         }
     }
 
-    void emitPlayerWave(BuildStream& bs, float& x, float spanX, float baseY, int groupID, bool isMini, std::mt19937& rng) {
+    void emitPlayerWave(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, bool isMini, std::mt19937& rng) {
         float gap = isMini ? 165.f : 150.f;
         float currentY = baseY + 30.f;
-        float endX = x + spanX;
         std::uniform_int_distribution<int> dirDist(0, 1);
         int leg = 0;
 
-        while (x < endX - 150.f && bs.canAdd(10)) {
+        while (x + 90.f <= targetEndX && bs.canAdd(6)) {
             int dir = (leg % 2 == 0) ? 1 : -1;
             if (leg >= 2) dir = (dirDist(rng) == 0) ? 1 : -1;
             if (currentY >= baseY + 120.f) dir = -1;
@@ -715,27 +1046,36 @@ namespace EditorSuiteEngine {
 
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, slopeFloorY, floorRot, groupID), 1);
                 bs.addRaw(fmt::format("1,1755,2,{},3,{},57,{};", x, slopeFloorY, groupID), 1);
-                bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, slopeFloorY - 30.f, g_state.baseChannel, groupID), 1);
+                if (!bs.compactMode) {
+                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, slopeFloorY - 30.f, g_state.baseChannel, groupID), 1);
+                }
 
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, slopeCeilY, ceilRot, groupID), 1);
                 bs.addRaw(fmt::format("1,1755,2,{},3,{},57,{};", x, slopeCeilY, groupID), 1);
-                bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, slopeCeilY + 30.f, g_state.baseChannel, groupID), 1);
+                if (!bs.compactMode) {
+                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, slopeCeilY + 30.f, g_state.baseChannel, groupID), 1);
+                }
 
                 x += 30.f;
                 currentY += dir * 30.f;
             }
             ++leg;
         }
+        // Pad corridor cleanly to exact targetEndX
+        while (x < targetEndX - 1.f && bs.canAdd(2)) {
+            emitCustomGroundColumn(bs, x, baseY, groupID, false);
+            bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, baseY + gap + 30.f, groupID), 1);
+            x += 30.f;
+        }
     }
 
-    void emitPlayerFlightCorridor(BuildStream& bs, float& x, float spanX, float baseY, int groupID, int modeID, std::mt19937& rng) {
+    void emitPlayerFlightCorridor(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, int modeID, std::mt19937& rng) {
         float floorY = baseY;
         float ceilY = baseY + 210.f;
-        float endX = x + spanX;
         std::uniform_int_distribution<int> shiftDist(-1, 1);
         int idx = 0;
 
-        while (x < endX - 180.f && bs.canAdd(14)) {
+        while (x + 210.f <= targetEndX && bs.canAdd(8)) {
             int delta = shiftDist(rng);
             float nextFloor = std::clamp(floorY + delta * 30.f, baseY, baseY + 60.f);
             float nextCeil  = nextFloor + 210.f;
@@ -755,7 +1095,9 @@ namespace EditorSuiteEngine {
             for (int dx = 0; dx < 180; dx += 30) {
                 emitCustomGroundColumn(bs, x + dx, floorY, groupID, dx == 90);
                 bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + dx, ceilY, groupID), 1);
-                bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x + dx, ceilY + 30.f, g_state.baseChannel, groupID), 1);
+                if (!bs.compactMode) {
+                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x + dx, ceilY + 30.f, g_state.baseChannel, groupID), 1);
+                }
             }
 
             float midY = snap30((floorY + ceilY) * 0.5f);
@@ -774,20 +1116,26 @@ namespace EditorSuiteEngine {
             x += 180.f;
             ++idx;
         }
+        while (x < targetEndX - 1.f && bs.canAdd(2)) {
+            emitCustomGroundColumn(bs, x, baseY, groupID, false);
+            bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, ceilY, groupID), 1);
+            x += 30.f;
+        }
     }
 
-    void emitPlayerBallSpider(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec) {
+    void emitPlayerBallSpider(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec) {
         float ceilY = baseY + 120.f;
         float step = snap30(std::clamp(uPerSec * 0.45f, 120.f, 210.f));
-        float endX = x + spanX;
         int idx = 0;
 
-        while (x < endX - step && bs.canAdd(10)) {
+        while (x + step <= targetEndX && bs.canAdd(6)) {
             int blocks = static_cast<int>(step / 30.f);
             for (int b = 0; b < blocks; ++b) {
                 emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, b == 1);
                 bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + b * 30.f, ceilY, groupID), 1);
-                bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,5,25,3,57,{};", x + b * 30.f, ceilY, g_state.detailChannel, groupID), 1);
+                if (!bs.compactMode) {
+                    bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,5,25,3,57,{};", x + b * 30.f, ceilY, g_state.detailChannel, groupID), 1);
+                }
             }
             if (idx > 0) {
                 if (idx % 2 == 1) {
@@ -802,14 +1150,18 @@ namespace EditorSuiteEngine {
             x += step;
             ++idx;
         }
+        while (x < targetEndX - 1.f && bs.canAdd(2)) {
+            emitCustomGroundColumn(bs, x, baseY, groupID, false);
+            bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, ceilY, groupID), 1);
+            x += 30.f;
+        }
     }
 
-    void emitPlayerRobot(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec) {
+    void emitPlayerRobot(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec) {
         float gap = snap30(std::clamp(uPerSec * 0.25f, 60.f, 150.f));
-        float endX = x + spanX;
         int idx = 0;
 
-        while (x < endX - 240.f && bs.canAdd(10)) {
+        while (x + 150.f + gap <= targetEndX && bs.canAdd(6)) {
             float platY = (idx % 2 == 0) ? (baseY + 60.f) : baseY;
             bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + 30.f, baseY - 30.f, groupID), 1);
             bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", x + 30.f, baseY, groupID), 1);
@@ -820,16 +1172,19 @@ namespace EditorSuiteEngine {
             x = landX + 120.f;
             ++idx;
         }
+        while (x < targetEndX - 1.f && bs.canAdd(1)) {
+            emitCustomGroundColumn(bs, x, baseY, groupID, false);
+            x += 30.f;
+        }
     }
 
-    void emitPlayerDual(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec) {
+    void emitPlayerDual(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec) {
         float midFloorY = baseY + 120.f;
         float topCeilY  = baseY + 240.f;
         float step = snap30(std::clamp(uPerSec * 0.52f, 150.f, 240.f));
-        float endX = x + spanX;
         int idx = 0;
 
-        while (x < endX - step && bs.canAdd(14)) {
+        while (x + step + 120.f <= targetEndX && bs.canAdd(8)) {
             int blocks = static_cast<int>(step / 30.f);
             for (int b = 0; b < blocks; ++b) {
                 emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
@@ -844,8 +1199,10 @@ namespace EditorSuiteEngine {
             ++idx;
         }
         bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 60.f, groupID), 1);
-        for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
-        x += 120.f;
+        while (x < targetEndX - 1.f && bs.canAdd(1)) {
+            emitCustomGroundColumn(bs, x, baseY, groupID, false);
+            x += 30.f;
+        }
     }
 
     void emitSongSyncedTriggers(BuildStream& bs, std::vector<float> const& beatXs, std::vector<float> const& energies, float y, int mainGroup, int bgGroup) {
@@ -917,6 +1274,7 @@ namespace EditorSuiteEngine {
         int mainGroup = 0;
         int placedObjects = 0;
         int beatCount = 0;
+        double builtSeconds = 0.0;
     };
 
     GenSummary generateFullPlayerLevel(EditorUI* ui) {
@@ -931,9 +1289,15 @@ namespace EditorSuiteEngine {
         int bgGroup   = findNextFreeGroupID(ui->m_editorLayer, mainGroup);
         int airGroup  = findNextFreeGroupID(ui->m_editorLayer, mainGroup, bgGroup);
 
+        double targetTotalSec = getRequestedTotalSeconds();
+
         BuildStream bs;
         bs.budget = std::clamp(g_state.maxObjects, 1000, 999999);
         bs.unlimited = g_state.unlimitedObjects;
+        // Enable compact mode automatically if full deco would exceed object budget for long runs (e.g. 4:11)
+        if (!bs.unlimited && bs.budget < static_cast<int>(targetTotalSec * 65.0)) {
+            bs.compactMode = true;
+        }
 
         std::random_device rd;
         std::mt19937 rng(rd());
@@ -945,26 +1309,25 @@ namespace EditorSuiteEngine {
         if (g_state.placeStartPos) {
             emitCustomGroundColumn(bs, startX - 60.f, baseY, mainGroup, false);
             emitCustomGroundColumn(bs, startX - 30.f, baseY, mainGroup, false);
-            bs.addRaw(fmt::format("1,31,2,{},3,{},57,{};", startX - 30.f, baseY + 30.f, mainGroup), 1);
+            bs.addRaw(fmt::format("1,31,2,{},3,{},57,{};", startX, baseY + 30.f, mainGroup), 1);
         }
 
-        float totalSec = getRequestedTotalSeconds();
-        float startTimeSec = std::max(0.f, (startX - 150.f) / 311.58f);
-        float beatPeriod = 60.f / std::clamp(g_state.bpm, 40.f, 320.f);
-
-        int totalBeats = std::max(4, static_cast<int>(std::round(totalSec / beatPeriod)));
-        int phraseBeats = 8;
-        int numPhrases = std::max(1, (totalBeats + phraseBeats - 1) / phraseBeats);
+        double startTimeOffset = std::max(0.0, (startX - 150.0) / 311.58);
+        double beatPeriod = 60.0 / std::clamp(static_cast<double>(g_state.bpm), 40.0, 320.0);
+        double phraseTargetSec = 8.0 * beatPeriod;
 
         auto pool = getEnabledModePool();
         std::vector<float> beatXs;
         std::vector<float> beatEnergies;
 
-        for (int p = 0; p < numPhrases; ++p) {
-            if (!bs.canAdd(25)) break;
+        double elapsedSec = 0.0;
+        double currentUPerSec = 311.58;
+        int p = 0;
 
-            float phraseStartSec = startTimeSec + p * phraseBeats * beatPeriod;
-            bool isDropSection = (phraseStartSec >= g_songData.dropTimeSec && phraseStartSec <= g_songData.dropTimeSec + 16.f);
+        while (elapsedSec + 0.12 < targetTotalSec && bs.canAdd(15)) {
+            double remSec = targetTotalSec - elapsedSec;
+            double songTimeSec = startTimeOffset + elapsedSec;
+            bool isDropSection = (songTimeSec >= g_songData.dropTimeSec && songTimeSec <= g_songData.dropTimeSec + 16.0);
 
             SpeedMode phraseSpeed = g_state.speedMode;
             if (g_state.speedMode == SpeedMode::SongAuto) {
@@ -975,7 +1338,7 @@ namespace EditorSuiteEngine {
                 else phraseSpeed = SpeedMode::Speed2x;
             }
 
-            float uPerSec = getSpeedUnitsPerSec(phraseSpeed);
+            double nextUPerSec = getSpeedUnitsPerSec(phraseSpeed);
             int spdPortal = getSpeedPortalID(phraseSpeed);
 
             bool useMini = false;
@@ -987,36 +1350,63 @@ namespace EditorSuiteEngine {
             int modePortal = pool[p % pool.size()];
             const char* signText = isDropSection ? "DROP!" : getModeShortSign(modePortal);
 
-            emitCleanTransitionGate(bs, x, baseY, mainGroup, spdPortal, useMini, modePortal, signText);
+            // Transition gate: first 30u at previous speed, speed portal at x+30, remaining 120u at new speed
+            double gateTime = (30.0 / currentUPerSec) + (120.0 / nextUPerSec);
+            if (remSec <= gateTime + 0.25) {
+                // Final micro-runway to hit exact targetTotalSec
+                float finalEndX = snap30(x + static_cast<float>(remSec * currentUPerSec));
+                while (x < finalEndX - 1.f && bs.canAdd(1)) {
+                    emitCustomGroundColumn(bs, x, baseY, mainGroup, false);
+                    elapsedSec += 30.0 / currentUPerSec;
+                    x += 30.f;
+                }
+                break;
+            }
 
-            int beatsInThisPhrase = std::min(phraseBeats, totalBeats - p * phraseBeats);
-            float phraseDuration = std::max(1.5f, beatsInThisPhrase * beatPeriod);
-            for (int b = 0; b < beatsInThisPhrase; ++b) {
-                float bt = phraseStartSec + b * beatPeriod;
-                beatXs.push_back(x + b * beatPeriod * uPerSec);
+            emitCleanTransitionGate(bs, x, baseY, mainGroup, spdPortal, useMini, modePortal, signText);
+            elapsedSec += gateTime;
+            currentUPerSec = nextUPerSec;
+            remSec = targetTotalSec - elapsedSec;
+
+            double thisPhraseSec = std::min(remSec, phraseTargetSec);
+            // Absorb tiny leftover sliver into final phrase so level ends on exact second
+            if (remSec - thisPhraseSec < 1.2) {
+                thisPhraseSec = remSec;
+            }
+
+            int beatsInPhrase = std::max(1, static_cast<int>(std::round(thisPhraseSec / beatPeriod)));
+            for (int b = 0; b < beatsInPhrase; ++b) {
+                double bt = songTimeSec + b * beatPeriod;
+                beatXs.push_back(x + static_cast<float>(b * beatPeriod * currentUPerSec));
                 size_t idx = static_cast<size_t>(bt / beatPeriod);
                 float e = (idx < g_songData.beatEnergies.size()) ? g_songData.beatEnergies[idx] : (isDropSection ? 0.95f : 0.7f);
                 beatEnergies.push_back(e);
             }
 
-            float phraseSpanX = snap30(std::max(330.f, phraseDuration * uPerSec));
+            float bodyStartX = x;
+            float targetPhraseEndX = snap30(bodyStartX + static_cast<float>(thisPhraseSec * currentUPerSec));
+            if (targetPhraseEndX < bodyStartX + 30.f) targetPhraseEndX = bodyStartX + 30.f;
 
+            float uFloat = static_cast<float>(currentUPerSec);
             switch (modePortal) {
-                case 12:   emitPlayerCube(bs, x, phraseSpanX, baseY, mainGroup, uPerSec, rng); break;
-                case 13:   emitPlayerFlightCorridor(bs, x, phraseSpanX, baseY, mainGroup, 13, rng); break;
-                case 47:   emitPlayerBallSpider(bs, x, phraseSpanX, baseY, mainGroup, uPerSec); break;
-                case 111:  emitPlayerFlightCorridor(bs, x, phraseSpanX, baseY, mainGroup, 111, rng); break;
-                case 660:  emitPlayerWave(bs, x, phraseSpanX, baseY, mainGroup, useMini, rng); break;
-                case 749:  emitPlayerRobot(bs, x, phraseSpanX, baseY, mainGroup, uPerSec); break;
-                case 1331: emitPlayerBallSpider(bs, x, phraseSpanX, baseY, mainGroup, uPerSec); break;
-                case 1933: emitPlayerFlightCorridor(bs, x, phraseSpanX, baseY, mainGroup, 1933, rng); break;
-                case 286:  emitPlayerDual(bs, x, phraseSpanX, baseY, mainGroup, uPerSec); break;
+                case 12:   emitPlayerCube(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat, rng); break;
+                case 13:   emitPlayerFlightCorridor(bs, x, targetPhraseEndX, baseY, mainGroup, 13, rng); break;
+                case 47:   emitPlayerBallSpider(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
+                case 111:  emitPlayerFlightCorridor(bs, x, targetPhraseEndX, baseY, mainGroup, 111, rng); break;
+                case 660:  emitPlayerWave(bs, x, targetPhraseEndX, baseY, mainGroup, useMini, rng); break;
+                case 749:  emitPlayerRobot(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
+                case 1331: emitPlayerBallSpider(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
+                case 1933: emitPlayerFlightCorridor(bs, x, targetPhraseEndX, baseY, mainGroup, 1933, rng); break;
+                case 286:  emitPlayerDual(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
             }
+
+            elapsedSec += static_cast<double>(x - bodyStartX) / currentUPerSec;
+            ++p;
         }
 
-        emitCleanTransitionGate(bs, x, baseY, mainGroup, 201, false, 12, "GG!");
+        // Place finish marker right at the exact target time coordinate
+        emitLilSign(bs, x, baseY, "GG!", mainGroup);
         for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, mainGroup, false);
-        x += 120.f;
 
         emitAirAndBackgroundDeco(bs, startX, x, baseY, bgGroup, airGroup);
         emitSongSyncedTriggers(bs, beatXs, beatEnergies, baseY + 300.f, mainGroup, bgGroup);
@@ -1026,6 +1416,7 @@ namespace EditorSuiteEngine {
         summary.mainGroup = mainGroup;
         summary.placedObjects = bs.count;
         summary.beatCount = static_cast<int>(beatXs.size());
+        summary.builtSeconds = elapsedSec;
         return summary;
     }
 
@@ -1106,7 +1497,7 @@ namespace EditorSuiteEngine {
         int jawGroup  = findNextFreeGroupID(ui->m_editorLayer, headGroup);
         float x = getCameraCenterX(ui);
         float beatDt = 60.f / std::clamp(g_state.bpm, 40.f, 320.f);
-        float beatDx = std::max(60.f, snap30(beatDt * getSpeedUnitsPerSec(g_state.speedMode)));
+        float beatDx = std::max(60.f, snap30(beatDt * static_cast<float>(getSpeedUnitsPerSec(g_state.speedMode))));
 
         BuildStream bs;
         bs.budget = std::clamp(g_state.maxObjects, 1000, 999999);
@@ -1138,7 +1529,7 @@ namespace EditorSuiteEngine {
         float startX = getCameraCenterX(ui);
         float baseY = 135.f;
         float beatDt = 60.f / std::clamp(g_state.bpm, 40.f, 320.f);
-        float beatDx = std::max(60.f, snap30(beatDt * getSpeedUnitsPerSec(g_state.speedMode)));
+        float beatDx = std::max(60.f, snap30(beatDt * static_cast<float>(getSpeedUnitsPerSec(g_state.speedMode))));
 
         BuildStream bs;
         bs.budget = std::clamp(g_state.maxObjects, 1000, 999999);
@@ -1223,7 +1614,7 @@ namespace EditorSuiteEngine {
         }
 
         float beatDt = 60.f / std::clamp(g_state.bpm, 40.f, 320.f);
-        float beatDx = std::max(60.f, snap30(beatDt * getSpeedUnitsPerSec(g_state.speedMode)));
+        float beatDx = std::max(60.f, snap30(beatDt * static_cast<float>(getSpeedUnitsPerSec(g_state.speedMode))));
 
         std::vector<float> beatXs;
         std::vector<float> energies;
@@ -1247,7 +1638,7 @@ namespace EditorSuiteEngine {
         int spinGroup = findNextFreeGroupID(ui->m_editorLayer, mainGroup);
         float x = getCameraCenterX(ui);
         float beatDt = 60.f / std::clamp(g_state.bpm, 40.f, 320.f);
-        float beatDx = std::max(60.f, snap30(beatDt * getSpeedUnitsPerSec(g_state.speedMode)));
+        float beatDx = std::max(60.f, snap30(beatDt * static_cast<float>(getSpeedUnitsPerSec(g_state.speedMode))));
 
         BuildStream bs;
         bs.budget = std::clamp(g_state.maxObjects, 1000, 999999);
@@ -1430,6 +1821,7 @@ protected:
 
     TextInput* m_minInput = nullptr;
     TextInput* m_secInput = nullptr;
+    TextInput* m_mp3Input = nullptr;
     TextInput* m_bpmInput = nullptr;
     TextInput* m_objBudgetInput = nullptr;
     CCLabelBMFont* m_unlimLabel = nullptr;
@@ -1455,7 +1847,7 @@ protected:
             EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, false);
         }
 
-        this->setTitle("Editor Suite v5.0 — Song Sync & Creator Studio");
+        this->setTitle("Editor Suite v5.1 — MP3 & Exact Song Sync Studio");
 
         auto winSize = m_mainLayer->getContentSize();
         float cx = winSize.width / 2.f;
@@ -1475,7 +1867,7 @@ protected:
         }
 
         m_statusBanner = CCLabelBMFont::create("", "goldFont.fnt");
-        m_statusBanner->setScale(0.45f);
+        m_statusBanner->setScale(0.43f);
         m_statusBanner->setPosition({ cx, winSize.height - 66.f });
         m_mainLayer->addChild(m_statusBanner);
 
@@ -1496,14 +1888,38 @@ protected:
         return true;
     }
 
+    bool parseColonTimeIfPresent(std::string const& raw) {
+        auto colon = raw.find(':');
+        if (colon == std::string::npos) return false;
+        int m = geode::utils::numFromString<int>(raw.substr(0, colon)).unwrapOr(0);
+        int s = geode::utils::numFromString<int>(raw.substr(colon + 1)).unwrapOr(0);
+        g_state.lengthMin = std::clamp(m, 0, 30);
+        g_state.lengthSec = std::clamp(s, 0, 59);
+        if (m_minInput) m_minInput->setString(fmt::format("{}", g_state.lengthMin));
+        if (m_secInput) m_secInput->setString(fmt::format("{:02d}", g_state.lengthSec));
+        return true;
+    }
+
     void syncInputsToState() {
+        bool parsedColon = false;
         if (m_minInput) {
-            int m = geode::utils::numFromString<int>(m_minInput->getString()).unwrapOr(g_state.lengthMin);
-            g_state.lengthMin = std::clamp(m, 0, 15);
+            std::string rawMin = std::string(m_minInput->getString());
+            if (parseColonTimeIfPresent(rawMin)) {
+                parsedColon = true;
+            } else {
+                int m = geode::utils::numFromString<int>(rawMin).unwrapOr(g_state.lengthMin);
+                g_state.lengthMin = std::clamp(m, 0, 30);
+            }
         }
-        if (m_secInput) {
-            int s = geode::utils::numFromString<int>(m_secInput->getString()).unwrapOr(g_state.lengthSec);
-            g_state.lengthSec = std::clamp(s, 0, 59);
+        if (m_secInput && !parsedColon) {
+            std::string rawSec = std::string(m_secInput->getString());
+            if (!parseColonTimeIfPresent(rawSec)) {
+                int s = geode::utils::numFromString<int>(rawSec).unwrapOr(g_state.lengthSec);
+                g_state.lengthSec = std::clamp(s, 0, 59);
+            }
+        }
+        if (m_mp3Input) {
+            g_state.customMp3Path = EditorSuiteEngine::trimString(std::string(m_mp3Input->getString()));
         }
         if (m_bpmInput) {
             float b = geode::utils::numFromString<float>(m_bpmInput->getString()).unwrapOr(g_state.bpm);
@@ -1524,127 +1940,156 @@ protected:
         menu->setPosition({ cx, cy });
         page->addChild(menu);
 
-        auto minLbl = CCLabelBMFont::create("Min:", "goldFont.fnt");
-        minLbl->setScale(0.52f);
-        minLbl->setPosition({ cx - 196.f, cy + 50.f });
-        page->addChild(minLbl);
+        // Row 1: Exact Length (Min : Sec) + Full Song Len + Analyze Song
+        auto lenLbl = CCLabelBMFont::create("Len:", "goldFont.fnt");
+        lenLbl->setScale(0.5f);
+        lenLbl->setPosition({ cx - 202.f, cy + 58.f });
+        page->addChild(lenLbl);
 
-        m_minInput = TextInput::create(42.f, "0");
-        m_minInput->setPosition({ cx - 156.f, cy + 50.f });
+        m_minInput = TextInput::create(38.f, "4");
+        m_minInput->setPosition({ cx - 164.f, cy + 58.f });
         m_minInput->setString(fmt::format("{}", g_state.lengthMin));
         page->addChild(m_minInput);
 
-        auto secLbl = CCLabelBMFont::create("Sec:", "goldFont.fnt");
-        secLbl->setScale(0.52f);
-        secLbl->setPosition({ cx - 110.f, cy + 50.f });
-        page->addChild(secLbl);
+        auto colonLbl = CCLabelBMFont::create(":", "goldFont.fnt");
+        colonLbl->setScale(0.55f);
+        colonLbl->setPosition({ cx - 140.f, cy + 58.f });
+        page->addChild(colonLbl);
 
-        m_secInput = TextInput::create(44.f, "30");
-        m_secInput->setPosition({ cx - 68.f, cy + 50.f });
-        m_secInput->setString(fmt::format("{}", g_state.lengthSec));
+        m_secInput = TextInput::create(42.f, "11");
+        m_secInput->setPosition({ cx - 114.f, cy + 58.f });
+        m_secInput->setString(fmt::format("{:02d}", g_state.lengthSec));
         page->addChild(m_secInput);
 
         auto fullSongBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Full Song Len", "goldFont.fnt", "GJ_button_05.png", 0.48f),
+            ButtonSprite::create("Full Song Len", "goldFont.fnt", "GJ_button_05.png", 0.46f),
             this, menu_selector(EditorSuitePopup::onUseFullSongLength)
         );
-        fullSongBtn->setPosition({ 18.f, 50.f });
+        fullSongBtn->setPosition({ -24.f, 58.f });
         menu->addChild(fullSongBtn);
 
         auto analyzeBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Analyze Song", "goldFont.fnt", "GJ_button_02.png", 0.5f),
+            ButtonSprite::create("Analyze Song", "goldFont.fnt", "GJ_button_02.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onAnalyzeSongNow)
         );
-        analyzeBtn->setPosition({ 145.f, 50.f });
+        analyzeBtn->setPosition({ 116.f, 58.f });
         menu->addChild(analyzeBtn);
 
+        // Row 2: Direct MP3 Support (when Newgrounds song isn't available)
+        auto mp3Lbl = CCLabelBMFont::create("MP3:", "goldFont.fnt");
+        mp3Lbl->setScale(0.5f);
+        mp3Lbl->setPosition({ cx - 202.f, cy + 20.f });
+        page->addChild(mp3Lbl);
+
+        m_mp3Input = TextInput::create(186.f, "song.mp3 or path");
+        m_mp3Input->setPosition({ cx - 90.f, cy + 20.f });
+        m_mp3Input->setString(g_state.customMp3Path);
+        page->addChild(m_mp3Input);
+
+        auto loadMp3Btn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Load MP3", "goldFont.fnt", "GJ_button_01.png", 0.46f),
+            this, menu_selector(EditorSuitePopup::onLoadCustomMp3)
+        );
+        loadMp3Btn->setPosition({ 52.f, 20.f });
+        menu->addChild(loadMp3Btn);
+
+        auto scanMp3Btn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Scan MP3s", "goldFont.fnt", "GJ_button_04.png", 0.46f),
+            this, menu_selector(EditorSuitePopup::onScanNextMp3)
+        );
+        scanMp3Btn->setPosition({ 152.f, 20.f });
+        menu->addChild(scanMp3Btn);
+
+        // Row 3: BPM & Object Budget
         auto bpmLbl = CCLabelBMFont::create("BPM:", "goldFont.fnt");
-        bpmLbl->setScale(0.52f);
-        bpmLbl->setPosition({ cx - 196.f, cy + 8.f });
+        bpmLbl->setScale(0.5f);
+        bpmLbl->setPosition({ cx - 198.f, cy - 18.f });
         page->addChild(bpmLbl);
 
-        m_bpmInput = TextInput::create(54.f, "130");
-        m_bpmInput->setPosition({ cx - 148.f, cy + 8.f });
+        m_bpmInput = TextInput::create(52.f, "130");
+        m_bpmInput->setPosition({ cx - 150.f, cy - 18.f });
         m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
         page->addChild(m_bpmInput);
 
         auto objLbl = CCLabelBMFont::create("Max Obj:", "goldFont.fnt");
-        objLbl->setScale(0.5f);
-        objLbl->setPosition({ cx - 72.f, cy + 8.f });
+        objLbl->setScale(0.48f);
+        objLbl->setPosition({ cx - 76.f, cy - 18.f });
         page->addChild(objLbl);
 
-        m_objBudgetInput = TextInput::create(68.f, "5000");
-        m_objBudgetInput->setPosition({ cx - 8.f, cy + 8.f });
+        m_objBudgetInput = TextInput::create(68.f, "25000");
+        m_objBudgetInput->setPosition({ cx - 12.f, cy - 18.f });
         m_objBudgetInput->setString(fmt::format("{}", g_state.maxObjects));
         page->addChild(m_objBudgetInput);
 
         auto unlimBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Unlimited", "goldFont.fnt", "GJ_button_05.png", 0.48f),
+            ButtonSprite::create("Unlimited", "goldFont.fnt", "GJ_button_05.png", 0.46f),
             this, menu_selector(EditorSuitePopup::onToggleUnlimitedObjects)
         );
-        unlimBtn->setPosition({ 82.f, 8.f });
+        unlimBtn->setPosition({ 78.f, -18.f });
         menu->addChild(unlimBtn);
 
         m_unlimLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        m_unlimLabel->setScale(0.35f);
-        m_unlimLabel->setPosition({ cx + 158.f, cy + 8.f });
+        m_unlimLabel->setScale(0.34f);
+        m_unlimLabel->setPosition({ cx + 156.f, cy - 18.f });
         page->addChild(m_unlimLabel);
 
+        // Row 4: Speed, Size, StartPos
         auto spdBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Speed >", "goldFont.fnt", "GJ_button_04.png", 0.5f),
+            ButtonSprite::create("Speed >", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onCycleSpeed)
         );
-        spdBtn->setPosition({ -165.f, -34.f });
+        spdBtn->setPosition({ -165.f, -54.f });
         menu->addChild(spdBtn);
 
         m_speedLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        m_speedLabel->setScale(0.33f);
-        m_speedLabel->setPosition({ cx - 84.f, cy - 34.f });
+        m_speedLabel->setScale(0.32f);
+        m_speedLabel->setPosition({ cx - 84.f, cy - 54.f });
         page->addChild(m_speedLabel);
 
         auto sizeBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Size >", "goldFont.fnt", "GJ_button_04.png", 0.5f),
+            ButtonSprite::create("Size >", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onCycleSize)
         );
-        sizeBtn->setPosition({ 6.f, -34.f });
+        sizeBtn->setPosition({ 6.f, -54.f });
         menu->addChild(sizeBtn);
 
         m_sizeLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        m_sizeLabel->setScale(0.33f);
-        m_sizeLabel->setPosition({ cx + 88.f, cy - 34.f });
+        m_sizeLabel->setScale(0.32f);
+        m_sizeLabel->setPosition({ cx + 88.f, cy - 54.f });
         page->addChild(m_sizeLabel);
 
         auto spBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("StartPos", "goldFont.fnt", "GJ_button_05.png", 0.46f),
+            ButtonSprite::create("StartPos", "goldFont.fnt", "GJ_button_05.png", 0.45f),
             this, menu_selector(EditorSuitePopup::onToggleStartPos)
         );
-        spBtn->setPosition({ 162.f, -34.f });
+        spBtn->setPosition({ 162.f, -54.f });
         menu->addChild(spBtn);
 
         m_startPosLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        m_startPosLabel->setScale(0.32f);
-        m_startPosLabel->setPosition({ cx + 210.f, cy - 34.f });
+        m_startPosLabel->setScale(0.31f);
+        m_startPosLabel->setPosition({ cx + 210.f, cy - 54.f });
         page->addChild(m_startPosLabel);
 
+        // Row 5: Generate + StartPos + Audit
         auto genBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Generate Player-Level Run", "goldFont.fnt", "GJ_button_01.png", 0.58f),
+            ButtonSprite::create("Generate Player-Level Run", "goldFont.fnt", "GJ_button_01.png", 0.56f),
             this, menu_selector(EditorSuitePopup::onGeneratePlayerLevel)
         );
-        genBtn->setPosition({ -85.f, -84.f });
+        genBtn->setPosition({ -85.f, -92.f });
         menu->addChild(genBtn);
 
         auto dropSpBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("+ StartPos", "goldFont.fnt", "GJ_button_04.png", 0.5f),
+            ButtonSprite::create("+ StartPos", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onDropStartPos)
         );
-        dropSpBtn->setPosition({ 68.f, -84.f });
+        dropSpBtn->setPosition({ 68.f, -92.f });
         menu->addChild(dropSpBtn);
 
         auto auditBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Audit", "goldFont.fnt", "GJ_button_02.png", 0.52f),
+            ButtonSprite::create("Audit", "goldFont.fnt", "GJ_button_02.png", 0.5f),
             this, menu_selector(EditorSuitePopup::onAuditTransitions)
         );
-        auditBtn->setPosition({ 162.f, -84.f });
+        auditBtn->setPosition({ 162.f, -92.f });
         menu->addChild(auditBtn);
     }
 
@@ -1854,10 +2299,10 @@ protected:
             : 1;
 
         m_statusBanner->setString(
-            fmt::format("{} | Drop @{:.1f}s | Budget: {} | Group #{}",
+            fmt::format("{} ({}) | Drop @{:.1f}s | Group #{}",
                 g_songData.songTitle,
+                EditorSuiteEngine::formatMinutesSeconds(g_songData.durationSec),
                 g_songData.dropTimeSec,
-                g_state.unlimitedObjects ? "UNLIMITED" : fmt::format("{}", g_state.maxObjects),
                 nextG
             ).c_str()
         );
@@ -1904,7 +2349,46 @@ protected:
     void onAnalyzeSongNow(CCObject*) {
         syncInputsToState();
         if (m_editorUI && m_editorUI->m_editorLayer) {
-            EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true);
+            EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, false);
+            if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
+            refreshAllLabels();
+        }
+    }
+
+    void onLoadCustomMp3(CCObject*) {
+        syncInputsToState();
+        if (g_state.customMp3Path.empty()) {
+            Notification::create("Type an .mp3 filename or path, or click Scan MP3s!", NotificationIcon::Warning)->show();
+            return;
+        }
+        std::filesystem::path found;
+        if (!EditorSuiteEngine::resolveMp3InputPath(g_state.customMp3Path, found)) {
+            Notification::create(fmt::format("MP3 not found: {}", g_state.customMp3Path), NotificationIcon::Error)->show();
+            return;
+        }
+        g_state.customMp3Path = found.string();
+        if (m_mp3Input) m_mp3Input->setString(found.filename().string());
+
+        if (m_editorUI && m_editorUI->m_editorLayer) {
+            EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, true);
+            if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
+            refreshAllLabels();
+        }
+    }
+
+    void onScanNextMp3(CCObject*) {
+        auto files = EditorSuiteEngine::findAvailableMp3Files();
+        if (files.empty()) {
+            Notification::create("No .mp3 files found in GD, Downloads, or Music folders.", NotificationIcon::Warning)->show();
+            return;
+        }
+        int idx = g_state.scannedMp3Index % static_cast<int>(files.size());
+        g_state.scannedMp3Index++;
+        g_state.customMp3Path = files[idx].string();
+        if (m_mp3Input) m_mp3Input->setString(files[idx].filename().string());
+
+        if (m_editorUI && m_editorUI->m_editorLayer) {
+            EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, true);
             if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
             refreshAllLabels();
         }
@@ -1914,12 +2398,12 @@ protected:
         if (m_editorUI && m_editorUI->m_editorLayer && !g_songData.analyzedFromAudio) {
             EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, false);
         }
-        int total = std::clamp(static_cast<int>(std::round(g_songData.durationSec)), 10, 900);
+        int total = std::clamp(static_cast<int>(std::round(g_songData.durationSec)), 4, 1800);
         g_state.lengthMin = total / 60;
         g_state.lengthSec = total % 60;
         if (m_minInput) m_minInput->setString(fmt::format("{}", g_state.lengthMin));
-        if (m_secInput) m_secInput->setString(fmt::format("{}", g_state.lengthSec));
-        Notification::create(fmt::format("Set Length to {}m {}s (Full Song)", g_state.lengthMin, g_state.lengthSec), NotificationIcon::Info)->show();
+        if (m_secInput) m_secInput->setString(fmt::format("{:02d}", g_state.lengthSec));
+        Notification::create(fmt::format("Set Exact Length to {}:{:02d}", g_state.lengthMin, g_state.lengthSec), NotificationIcon::Info)->show();
         refreshAllLabels();
     }
 
@@ -1979,8 +2463,11 @@ protected:
         auto res = EditorSuiteEngine::generateFullPlayerLevel(m_editorUI);
         if (res.mainGroup > 0) {
             Notification::create(
-                fmt::format("Built {}m {}s Player Run ({} objs, {} beats, Group #{})",
-                    g_state.lengthMin, g_state.lengthSec, res.placedObjects, res.beatCount, res.mainGroup),
+                fmt::format("Built Exact {} Run ({} objs, {} beats, Group #{})",
+                    EditorSuiteEngine::formatMinutesSeconds(res.builtSeconds),
+                    res.placedObjects,
+                    res.beatCount,
+                    res.mainGroup),
                 NotificationIcon::Success
             )->show();
         }
@@ -2121,7 +2608,8 @@ $on_game(Loaded) {
         if (!lel || !lel->m_editorUI || lel->m_playbackMode == PlaybackMode::Playing) return;
         auto res = EditorSuiteEngine::generateFullPlayerLevel(lel->m_editorUI);
         if (res.mainGroup > 0) {
-            Notification::create(fmt::format("Built Player Run ({} objs, Group #{})", res.placedObjects, res.mainGroup), NotificationIcon::Success)->show();
+            Notification::create(fmt::format("Built {} Run ({} objs, Group #{})",
+                EditorSuiteEngine::formatMinutesSeconds(res.builtSeconds), res.placedObjects, res.mainGroup), NotificationIcon::Success)->show();
         }
     });
 
