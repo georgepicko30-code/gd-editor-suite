@@ -1,0 +1,9 @@
+build/
+build-*/
+.geode/
+*.geode
+.vscode/
+.vs/
+.idea/
+.DS_Store
+Thumbs.db

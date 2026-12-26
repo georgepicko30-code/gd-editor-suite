@@ -1,0 +1,54 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "dev.custom.editor-suite",
+	"name": "Editor Suite",
+	"version": "v1.1.0",
+	"developer": "CustomDev",
+	"description": "Wave/Ship/Dual gameplay generator, themed auto-deco, automatic free Group ID detection, and editor keybinds for GD 2.2091.",
+	"dependencies": {
+		"geode.node-ids": ">=1.20.0"
+	},
+	"settings": {
+		"open-suite-bind": {
+			"type": "keybind",
+			"name": "Open Editor Suite",
+			"description": "Opens the Editor Suite popup inside the level editor.",
+			"default": ["Alt+E"],
+			"category": "editor"
+		},
+		"quick-gameplay-bind": {
+			"type": "keybind",
+			"name": "Quick Generate Gameplay",
+			"description": "Generates gameplay at the camera center using the active mode and difficulty.",
+			"default": ["Alt+G"],
+			"category": "editor"
+		},
+		"quick-deco-bind": {
+			"type": "keybind",
+			"name": "Quick Auto-Deco Selection",
+			"description": "Applies the active Deco Theme and Color Channels to selected objects.",
+			"default": ["Alt+D"],
+			"category": "editor"
+		},
+		"quick-group-bind": {
+			"type": "keybind",
+			"name": "Assign Next Free Group ID",
+			"description": "Scans the level for the lowest unused Group ID and assigns it to selected objects.",
+			"default": ["Alt+F"],
+			"category": "editor"
+		},
+		"quick-snap-bind": {
+			"type": "keybind",
+			"name": "Quick Grid Snap Selection",
+			"description": "Snaps all selected objects to the active editor grid interval.",
+			"default": ["Alt+S"],
+			"category": "editor"
+		}
+	}
+}
