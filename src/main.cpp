@@ -1,4 +1,5 @@
 #include <Geode/Geode.hpp>
+#include <Geode/fmod/fmod.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/ui/Popup.hpp>
@@ -81,29 +82,25 @@ struct SongAnalysisData {
     float durationSec = 60.f;
     float dropTimeSec = 15.f;
     std::vector<float> beatTimes;
-    std::vector<float> beatEnergies; // 0.0 .. 1.0 per beat
+    std::vector<float> beatEnergies;
     std::array<float, 16> bandPeaks {};
 };
 
 struct SuiteState {
-    int activeTab = 0; // 0: Song & Gen, 1: Modes & Style, 2: Deco & Monsters, 3: Draw & Crazy FX
+    int activeTab = 0;
 
-    // Length = Minutes and Seconds + BPM
     int lengthMin = 0;
     int lengthSec = 30;
     float bpm = 130.f;
     bool songSync = true;
 
-    // Custom Object Count: 1,000 to Unlimited
     int maxObjects = 5000;
     bool unlimitedObjects = false;
 
-    // Speed, Size & Start Pos
     SpeedMode speedMode = SpeedMode::SongAuto;
     SizeMode sizeMode = SizeMode::Normal;
     bool placeStartPos = true;
 
-    // User-Controlled Mode & Deco Toggles
     bool allowCube = true;
     bool allowShip = true;
     bool allowBall = true;
@@ -112,19 +109,17 @@ struct SuiteState {
     bool allowRobot = true;
     bool allowSpider = true;
     bool allowSwing = true;
-    bool allowDual = false;       // Disabled by default; user can toggle ON anytime
+    bool allowDual = false;
     bool allowOrbsPads = true;
     bool allowMiniPortal = true;
     bool allowAirBgDeco = true;
 
-    // Deco & Color Channels
     DecoTheme theme = DecoTheme::CyberNeon;
     int baseChannel = 1;
     int detailChannel = 2;
     int glowChannel = 3;
     int bgDecoChannel = 4;
 
-    // Custom 8x8 Drawing Canvas, Custom Sign Text & Crazy FX
     std::array<bool, 64> canvas {};
     DrawBrush brush = DrawBrush::NeonBlock;
     CrazyFXType crazyFX = CrazyFXType::DropShockwaveZoom;
@@ -140,7 +135,6 @@ namespace EditorSuiteEngine {
     void ensureDefaultCanvas() {
         if (g_state.canvasInitialized) return;
         g_state.canvasInitialized = true;
-        // Classic GD Icon / Star Emblem on 8x8 grid
         const int preset[64] = {
             0,0,1,1,1,1,0,0,
             0,1,0,0,0,0,1,0,
@@ -289,9 +283,6 @@ namespace EditorSuiteEngine {
         return std::round(v / 30.f) * 30.f;
     }
 
-    // ========================================================================
-    // REAL FMOD AUDIO WAVEFORM & BEAT ANALYZER (NEWGROUNDS & OFFICIAL SONGS)
-    // ========================================================================
     bool analyzeLevelSongAudio(LevelEditorLayer* lel, bool showToast) {
         g_songData.beatTimes.clear();
         g_songData.beatEnergies.clear();
@@ -308,7 +299,7 @@ namespace EditorSuiteEngine {
             } else {
                 int track = lel->m_levelSettings->m_audioTrack;
                 auto fileName = std::string(LevelTools::getAudioFileName(track));
-                audioPath = std::string(CCFileUtils::sharedFileUtils()->fullPathForFilename(fileName.c_str()));
+                audioPath = std::string(CCFileUtils::sharedFileUtils()->fullPathForFilename(fileName.c_str(), false));
                 g_songData.songTitle = fileName;
             }
         }
@@ -350,7 +341,6 @@ namespace EditorSuiteEngine {
                         int frameBytes = bytesPerSample * channels;
                         size_t totalFrames = len1 / static_cast<size_t>(frameBytes);
 
-                        // Compute 25ms RMS & Sub-Bass envelope windows across the whole track
                         size_t winFrames = std::max<size_t>(256, static_cast<size_t>(sampleRate * 0.025f));
                         size_t numWindows = totalFrames / winFrames;
 
@@ -385,7 +375,6 @@ namespace EditorSuiteEngine {
 
                         sound->unlock(ptr1, ptr2, len1, len2);
 
-                        // Normalize envelope & compute spectral band distribution
                         for (size_t w = 0; w < numWindows; ++w) {
                             env[w] /= maxEnv;
                         }
@@ -397,16 +386,14 @@ namespace EditorSuiteEngine {
                             g_songData.bandPeaks[b] = (endW > startW) ? std::clamp((avg / (endW - startW)) * 1.4f, 0.25f, 1.0f) : 0.5f;
                         }
 
-                        // Onset flux (positive energy jumps = kicks/snares)
                         std::vector<float> flux(numWindows, 0.f);
                         for (size_t w = 1; w < numWindows; ++w) {
                             flux[w] = std::max(0.f, env[w] - env[w - 1]);
                         }
 
-                        // Autocorrelation over BPM range 75..195 (0.025s per window -> 40 windows/sec)
                         float bestBPM = 130.f;
                         double bestScore = -1.0;
-                        size_t scanLimit = std::min<size_t>(numWindows, 2400); // First 60s for fast tempo lock
+                        size_t scanLimit = std::min<size_t>(numWindows, 2400);
                         for (int candBPM = 75; candBPM <= 195; ++candBPM) {
                             int lag = static_cast<int>(std::round((60.f / static_cast<float>(candBPM)) * 40.f));
                             if (lag <= 4 || static_cast<size_t>(lag) >= scanLimit) continue;
@@ -423,7 +410,6 @@ namespace EditorSuiteEngine {
                         g_songData.detectedBPM = bestBPM;
                         g_state.bpm = bestBPM;
 
-                        // Find Beat Drop (strongest sustained energy jump after 4 seconds)
                         float bestDropScore = 0.f;
                         float dropTime = std::min(15.f, g_songData.durationSec * 0.25f);
                         for (size_t w = 160; w + 80 < numWindows; ++w) {
@@ -440,7 +426,6 @@ namespace EditorSuiteEngine {
                         }
                         g_songData.dropTimeSec = dropTime;
 
-                        // Generate phase-locked beat grid snapped to local onset peaks
                         float beatPeriod = 60.f / bestBPM;
                         for (float t = 0.f; t <= g_songData.durationSec; t += beatPeriod) {
                             size_t centerW = static_cast<size_t>(t * 40.f);
@@ -464,7 +449,6 @@ namespace EditorSuiteEngine {
             }
         }
 
-        // Also incorporate any user-placed GD Editor Guidelines or fallback to BPM + Song Offset
         if (!g_songData.analyzedFromAudio) {
             float bpm = std::clamp(g_state.bpm, 40.f, 320.f);
             float period = 60.f / bpm;
@@ -510,9 +494,6 @@ namespace EditorSuiteEngine {
         return g_songData.analyzedFromAudio;
     }
 
-    // ========================================================================
-    // OBJECT BUDGET TRACKER (1,000 TO UNLIMITED)
-    // ========================================================================
     struct BuildStream {
         std::ostringstream ss;
         int count = 0;
@@ -530,23 +511,17 @@ namespace EditorSuiteEngine {
         }
     };
 
-    // ========================================================================
-    // CUSTOM GROUNDWORK (SAW-FREE MULTI-LAYER STRUCTURE & CONDUITS)
-    // ========================================================================
     void emitCustomGroundColumn(BuildStream& bs, float x, float topY, int groupID, bool addUnderTrim) {
-        // Core solid top block (ID 1)
         bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, topY, groupID), 1);
 
         if (!bs.canAdd(3)) return;
 
-        // Layer 1: Colored inner plate below top surface (ID 211 / 1011)
         int innerID = (g_state.theme == DecoTheme::CleanModern) ? 211 : 1011;
         if (topY > 45.f) {
             bs.addRaw(fmt::format("1,{},2,{},3,{},21,{},24,5,25,1,57,{};",
                 innerID, x, topY - 30.f, g_state.baseChannel, groupID), 1);
         }
 
-        // Layer 2: 3D Outline Frame (ID 504) + Diagonal Structural Brace (ID 467)
         bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},22,{},24,5,25,3,57,{};",
             x, topY, g_state.detailChannel, g_state.glowChannel, groupID), 1);
 
@@ -558,13 +533,9 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // ========================================================================
-    // LIL SIGNS (AUTHENTIC GD MINI SIGNPOSTS & ARROWS)
-    // ========================================================================
     void emitLilSign(BuildStream& bs, float x, float baseY, std::string const& text, int groupID) {
         if (!bs.canAdd(4)) return;
         std::string b64 = base64Encode(text);
-        // Signpost stem (ID 1753), Sign backing plate (ID 504), Glow accent (ID 503), Text (ID 914)
         bs.addRaw(fmt::format("1,1753,2,{},3,{},21,{},24,1,25,1,32,0.85,57,{};",
             x, baseY + 30.f, g_state.detailChannel, groupID), 1);
         bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,1,25,2,32,1.1,57,{};",
@@ -573,13 +544,9 @@ namespace EditorSuiteEngine {
             x, baseY + 56.f, b64, g_state.glowChannel, groupID), 1);
     }
 
-    // ========================================================================
-    // AIR DECO & COOL PARALLAX BACKGROUND DECO (B4 / B2 LAYERS)
-    // ========================================================================
     void emitAirAndBackgroundDeco(BuildStream& bs, float startX, float endX, float baseY, int bgGroup, int airGroup) {
         if (!g_state.allowAirBgDeco) return;
 
-        // 1. Background Deco on zLayer = -3 (B4 distant skyline towers, monolithic pillars & giant rings)
         for (float bx = startX + 90.f; bx < endX - 90.f; bx += 240.f) {
             if (!bs.canAdd(6)) break;
             int towerH = 4 + (static_cast<int>(bx / 240) % 4);
@@ -587,14 +554,12 @@ namespace EditorSuiteEngine {
                 bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,-3,25,1,32,1.15,57,{};",
                     bx, baseY + 60.f + h * 34.f, g_state.bgDecoChannel, bgGroup), 1);
             }
-            // Angled spire cap + distant ring
             bs.addRaw(fmt::format("1,467,2,{},3,{},6,0,21,{},24,-3,25,2,32,1.15,57,{};",
                 bx, baseY + 60.f + towerH * 34.f, g_state.bgDecoChannel, bgGroup), 1);
             bs.addRaw(fmt::format("1,725,2,{},3,{},21,{},24,-3,25,3,32,2.2,57,{};",
                 bx + 120.f, baseY + 225.f, g_state.glowChannel, bgGroup), 1);
         }
 
-        // 2. Air Deco on zLayer = 1 (B2 floating geometric shards, glow halos & light struts)
         for (float ax = startX + 120.f; ax < endX - 120.f; ax += 180.f) {
             if (!bs.canAdd(3)) break;
             float ay = baseY + 255.f + ((static_cast<int>(ax / 180) % 2) * 30.f);
@@ -607,40 +572,31 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // ========================================================================
-    // ROBTOP-STYLE CLUBSTEP MONSTER (AUTHENTIC DEMON HEAD + CHOMPING JAW)
-    // ========================================================================
     void emitRobTopClubstepMonster(BuildStream& bs, float x, float y, int headGroup, int jawGroup, float beatDt, float beatDx) {
         if (!bs.canAdd(24)) return;
 
-        // Upper Cranium Core (3x2 block structure + inner plates)
         for (int dx = -30; dx <= 30; dx += 30) {
             bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + dx, y + 45.f, headGroup), 1);
             bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x + dx, y + 45.f, g_state.baseChannel, headGroup), 1);
             bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},22,{},24,5,25,3,57,{};", x + dx, y + 45.f, g_state.detailChannel, g_state.glowChannel, headGroup), 1);
         }
 
-        // Angry Furrowed Brow Slopes (ID 468 / 321)
         bs.addRaw(fmt::format("1,468,2,{},3,{},6,90,21,{},24,5,25,4,57,{};", x - 30.f, y + 75.f, g_state.detailChannel, headGroup), 1);
         bs.addRaw(fmt::format("1,468,2,{},3,{},6,0,21,{},24,5,25,4,57,{};", x + 30.f, y + 75.f, g_state.detailChannel, headGroup), 1);
 
-        // Curved Demon Horns
         bs.addRaw(fmt::format("1,467,2,{},3,{},6,0,21,{},24,5,25,4,32,1.15,57,{};", x - 45.f, y + 75.f, g_state.detailChannel, headGroup), 1);
         bs.addRaw(fmt::format("1,467,2,{},3,{},6,270,21,{},24,5,25,4,32,1.15,57,{};", x + 45.f, y + 75.f, g_state.detailChannel, headGroup), 1);
 
-        // Menacing Glowing Demon Eyes (Glow Halo + Bright Core)
         bs.addRaw(fmt::format("1,503,2,{},3,{},21,{},24,5,25,2,32,1.0,57,{};", x - 18.f, y + 45.f, g_state.glowChannel, headGroup), 1);
         bs.addRaw(fmt::format("1,725,2,{},3,{},21,{},24,5,25,5,32,0.85,57,{};", x - 18.f, y + 45.f, g_state.glowChannel, headGroup), 1);
         bs.addRaw(fmt::format("1,503,2,{},3,{},21,{},24,5,25,2,32,1.0,57,{};", x + 18.f, y + 45.f, g_state.glowChannel, headGroup), 1);
         bs.addRaw(fmt::format("1,725,2,{},3,{},21,{},24,5,25,5,32,0.85,57,{};", x + 18.f, y + 45.f, g_state.glowChannel, headGroup), 1);
 
-        // Upper Row of 4 Sharp Fangs (ID 39 at 180 deg)
         for (int f = 0; f < 4; ++f) {
             float fx = x - 27.f + f * 18.f;
             bs.addRaw(fmt::format("1,39,2,{},3,{},6,180,21,{},24,5,25,4,57,{};", fx, y + 22.f, g_state.detailChannel, headGroup), 1);
         }
 
-        // Hinged Lower Jaw (jawGroup) + 3 Lower Fangs
         for (int dx = -30; dx <= 30; dx += 30) {
             bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + dx, y - 30.f, jawGroup), 1);
             bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x + dx, y - 30.f, g_state.baseChannel, jawGroup), 1);
@@ -650,7 +606,6 @@ namespace EditorSuiteEngine {
             bs.addRaw(fmt::format("1,39,2,{},3,{},6,0,21,{},24,5,25,4,57,{};", fx, y - 8.f, g_state.detailChannel, jawGroup), 1);
         }
 
-        // Beat-Synced Jaw Chomp & Eye Pulse
         for (int b = 0; b < 8; ++b) {
             if (!bs.canAdd(2)) break;
             float tx = x - 120.f + b * beatDx;
@@ -662,29 +617,19 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // ========================================================================
-    // BUG-FREE TRANSITION GATE (STANDARDIZED ENTRY/EXIT BRIDGE)
-    // ========================================================================
     void emitCleanTransitionGate(BuildStream& bs, float& x, float baseY, int groupID, int speedPortalID, bool isMini, int modePortalID, const char* signLabel) {
-        // 4-block flat landing & portal runway (120u) so any previous mode lands cleanly before switching!
         for (int b = 0; b < 5; ++b) {
             emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
         }
         if (signLabel && signLabel[0] != '\0') {
             emitLilSign(bs, x, baseY, signLabel, groupID);
         }
-        // Staggered portals: Speed at x+30, Size at x+60, Gamemode at x+90 (zero portal overlap!)
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", speedPortalID, x + 30.f, baseY + 75.f, groupID), 1);
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", isMini ? 101 : 99, x + 60.f, baseY + 75.f, groupID), 1);
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", modePortalID, x + 90.f, baseY + 75.f, groupID), 1);
         x += 150.f;
     }
 
-    // ========================================================================
-    // PLAYER-LEVEL GAMEPLAY GENERATORS (ZERO BUGGY TRANSITIONS)
-    // ========================================================================
-
-    // 1. PLAYER-LEVEL CUBE: Beat-synced Orb-to-Platform combos, Dash S-blocks, Pads & Tech Steps
     void emitPlayerCube(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec, std::mt19937& rng) {
         float endX = x + spanX;
         float safeGap = snap30(std::clamp(uPerSec * 0.22f, 60.f, 150.f));
@@ -693,7 +638,6 @@ namespace EditorSuiteEngine {
         while (x < endX - 240.f && bs.canAdd(12)) {
             int pat = patDist(rng);
             if (pat == 0) {
-                // Tech Staircase + Orb finisher
                 emitCustomGroundColumn(bs, x, baseY, groupID, true);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, false);
                 float x1 = x + safeGap;
@@ -704,7 +648,6 @@ namespace EditorSuiteEngine {
                 for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, x3 + b * 30.f, baseY, groupID, b == 1);
                 x = x3 + 90.f;
             } else if (pat == 1) {
-                // Beat-timed spike rhythm with overhead framing
                 int blocks = static_cast<int>(safeGap / 30.f) + 4;
                 for (int b = 0; b < blocks; ++b) {
                     emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, b % 2 == 0);
@@ -715,7 +658,6 @@ namespace EditorSuiteEngine {
                 }
                 x += blocks * 30.f;
             } else if (pat == 2) {
-                // Player-level Yellow Pad (35) -> Pink Orb (141) -> Elevated Platform
                 emitCustomGroundColumn(bs, x, baseY, groupID, false);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
                 bs.addRaw(fmt::format("1,35,2,{},3,{},57,{};", x + 30.f, baseY + 15.f, groupID), 1);
@@ -727,7 +669,6 @@ namespace EditorSuiteEngine {
                 for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, false);
                 x = landX + 90.f;
             } else if (pat == 3) {
-                // Green Dash Orb (1704) across pit with S-Block (1859) clean stop!
                 emitCustomGroundColumn(bs, x, baseY, groupID, false);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
                 float dashX = x + 75.f;
@@ -739,11 +680,9 @@ namespace EditorSuiteEngine {
                 }
                 float landX = dashX + 180.f;
                 for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, b == 1);
-                // S-Block stops dash cleanly right above the landing platform
                 bs.addRaw(fmt::format("1,1859,2,{},3,{},57,{};", landX + 15.f, baseY + 45.f, groupID), 1);
                 x = landX + 120.f;
             } else {
-                // Spider Orb (3004) instant ceiling warp -> Blue Orb (84) drop
                 emitCustomGroundColumn(bs, x, baseY, groupID, false);
                 emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
                 float spX = x + 75.f;
@@ -762,7 +701,6 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // 2. PLAYER-LEVEL WAVE: Sloped 45° corridors with D-Blocks (1755) + Open Diamond Chambers
     void emitPlayerWave(BuildStream& bs, float& x, float spanX, float baseY, int groupID, bool isMini, std::mt19937& rng) {
         float gap = isMini ? 165.f : 150.f;
         float currentY = baseY + 30.f;
@@ -782,7 +720,6 @@ namespace EditorSuiteEngine {
                 int floorRot = (dir > 0) ? 0 : 90;
                 int ceilRot  = (dir > 0) ? 270 : 180;
 
-                // Sloped corridor + D-block (1755) safety liner + outer layered structure
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, slopeFloorY, floorRot, groupID), 1);
                 bs.addRaw(fmt::format("1,1755,2,{},3,{},57,{};", x, slopeFloorY, groupID), 1);
                 bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, slopeFloorY - 30.f, g_state.baseChannel, groupID), 1);
@@ -798,7 +735,6 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // 3. PLAYER-LEVEL FLIGHT CORRIDOR (SHIP / UFO / SWING): Sloped caves, floating diamonds & mid-air orbs
     void emitPlayerFlightCorridor(BuildStream& bs, float& x, float spanX, float baseY, int groupID, int modeID, std::mt19937& rng) {
         float floorY = baseY;
         float ceilY = baseY + 210.f;
@@ -831,10 +767,8 @@ namespace EditorSuiteEngine {
 
             float midY = snap30((floorY + ceilY) * 0.5f);
             if (modeID == 1933) {
-                // Swing: central sawblade with wide upper & lower weaving lanes
                 bs.addRaw(fmt::format("1,88,2,{},3,{},57,{};", x + 90.f, midY, groupID), 1);
             } else if (idx % 3 == 1 && g_state.allowOrbsPads) {
-                // Player-level Ship/UFO mid-corridor Pink/Yellow Orb + floor/ceiling spike
                 bs.addRaw(fmt::format("1,141,2,{},3,{},57,{};", x + 90.f, midY, groupID), 1);
                 bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", x + 90.f, floorY + 30.f, groupID), 1);
             } else if (idx % 2 == 0) {
@@ -849,7 +783,6 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // 4. PLAYER-LEVEL BALL & SPIDER: Synced Blue/Green Orbs + Alternating Chambers
     void emitPlayerBallSpider(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec) {
         float ceilY = baseY + 120.f;
         float step = snap30(std::clamp(uPerSec * 0.45f, 120.f, 210.f));
@@ -878,7 +811,6 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // 5. PLAYER-LEVEL ROBOT: Micro-hops (+30u) into Full Hold Jumps (+90u) with Yellow Orbs
     void emitPlayerRobot(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec) {
         float gap = snap30(std::clamp(uPerSec * 0.25f, 60.f, 150.f));
         float endX = x + spanX;
@@ -897,7 +829,6 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // 6. PLAYER-LEVEL DUAL (ONLY IF USER TOGGLED DUAL ON)
     void emitPlayerDual(BuildStream& bs, float& x, float spanX, float baseY, int groupID, float uPerSec) {
         float midFloorY = baseY + 120.f;
         float topCeilY  = baseY + 240.f;
@@ -919,15 +850,11 @@ namespace EditorSuiteEngine {
             x += step;
             ++idx;
         }
-        // Cleanly exit Dual via Single Portal (287) + 4-block landing bridge
         bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 60.f, groupID), 1);
         for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
         x += 120.f;
     }
 
-    // ========================================================================
-    // SONG-SYNCED COLOR, BEAT PULSE & DROP CAMERA TRIGGERS
-    // ========================================================================
     void emitSongSyncedTriggers(BuildStream& bs, std::vector<float> const& beatXs, std::vector<float> const& energies, float y, int mainGroup, int bgGroup) {
         const auto& pal = getThemePalette(g_state.theme);
         if (beatXs.empty()) return;
@@ -1022,7 +949,6 @@ namespace EditorSuiteEngine {
         float x = startX;
         float baseY = 105.f;
 
-        // Place Start Pos if enabled
         if (g_state.placeStartPos) {
             emitCustomGroundColumn(bs, startX - 60.f, baseY, mainGroup, false);
             emitCustomGroundColumn(bs, startX - 30.f, baseY, mainGroup, false);
@@ -1033,7 +959,6 @@ namespace EditorSuiteEngine {
         float startTimeSec = std::max(0.f, (startX - 150.f) / 311.58f);
         float beatPeriod = 60.f / std::clamp(g_state.bpm, 40.f, 320.f);
 
-        // Slice requested duration into 8-beat musical phrases synced to the song's energy curve
         int totalBeats = std::max(4, static_cast<int>(std::round(totalSec / beatPeriod)));
         int phraseBeats = 8;
         int numPhrases = std::max(1, (totalBeats + phraseBeats - 1) / phraseBeats);
@@ -1048,7 +973,6 @@ namespace EditorSuiteEngine {
             float phraseStartSec = startTimeSec + p * phraseBeats * beatPeriod;
             bool isDropSection = (phraseStartSec >= g_songData.dropTimeSec && phraseStartSec <= g_songData.dropTimeSec + 16.f);
 
-            // Pick speed from song energy or user's chosen speed
             SpeedMode phraseSpeed = g_state.speedMode;
             if (g_state.speedMode == SpeedMode::SongAuto) {
                 if (isDropSection) phraseSpeed = SpeedMode::Speed3x;
@@ -1070,16 +994,13 @@ namespace EditorSuiteEngine {
             int modePortal = pool[p % pool.size()];
             const char* signText = isDropSection ? "DROP!" : getModeShortSign(modePortal);
 
-            // Standardized Transition Gate (zero overlapping portals or mid-air drops!)
             emitCleanTransitionGate(bs, x, baseY, mainGroup, spdPortal, useMini, modePortal, signText);
 
-            // Map every beat in this phrase to exact X coordinates
             int beatsInThisPhrase = std::min(phraseBeats, totalBeats - p * phraseBeats);
             float phraseDuration = std::max(1.5f, beatsInThisPhrase * beatPeriod);
             for (int b = 0; b < beatsInThisPhrase; ++b) {
                 float bt = phraseStartSec + b * beatPeriod;
                 beatXs.push_back(x + b * beatPeriod * uPerSec);
-                // Look up analyzed energy at timestamp bt
                 size_t idx = static_cast<size_t>(bt / beatPeriod);
                 float e = (idx < g_songData.beatEnergies.size()) ? g_songData.beatEnergies[idx] : (isDropSection ? 0.95f : 0.7f);
                 beatEnergies.push_back(e);
@@ -1100,12 +1021,10 @@ namespace EditorSuiteEngine {
             }
         }
 
-        // Clean Final Gate + Safe Landing Runway
         emitCleanTransitionGate(bs, x, baseY, mainGroup, 201, false, 12, "GG!");
         for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, mainGroup, false);
         x += 120.f;
 
-        // Add Parallax Background Deco, Air Deco & Beat-Synced Triggers
         emitAirAndBackgroundDeco(bs, startX, x, baseY, bgGroup, airGroup);
         emitSongSyncedTriggers(bs, beatXs, beatEnergies, baseY + 300.f, mainGroup, bgGroup);
 
@@ -1117,9 +1036,6 @@ namespace EditorSuiteEngine {
         return summary;
     }
 
-    // ========================================================================
-    // DECORATION, CLUBSTEP MONSTER, SIGNS & SONG EQUALIZER ACTIONS
-    // ========================================================================
     int applySawFreeGroundAndBlockDeco(EditorUI* ui) {
         if (!ui || !ui->m_editorLayer) return 0;
         auto selected = ui->getSelectedObjects();
@@ -1513,16 +1429,12 @@ namespace EditorSuiteEngine {
     }
 }
 
-// ============================================================================
-// 4-TAB POPUP UI (PURE NON-AI SONG ANALYZER, PLAYER GAMEPLAY & DECO STUDIO)
-// ============================================================================
 class EditorSuitePopup : public Popup {
 protected:
     EditorUI* m_editorUI = nullptr;
     CCLayer* m_tabPages[4] = { nullptr, nullptr, nullptr, nullptr };
     CCLabelBMFont* m_statusBanner = nullptr;
 
-    // Tab 0 (Song & Gen)
     TextInput* m_minInput = nullptr;
     TextInput* m_secInput = nullptr;
     TextInput* m_bpmInput = nullptr;
@@ -1532,15 +1444,12 @@ protected:
     CCLabelBMFont* m_sizeLabel = nullptr;
     CCLabelBMFont* m_startPosLabel = nullptr;
 
-    // Tab 1 (Mode & Style Toggles)
     CCLabelBMFont* m_toggleLabels[12] = {};
 
-    // Tab 2 (Deco, Signs & Monsters)
     CCLabelBMFont* m_themeLabel = nullptr;
     CCLabelBMFont* m_chLabel = nullptr;
     TextInput* m_signTextInput = nullptr;
 
-    // Tab 3 (Custom 8x8 Song-Synced Drawing & Crazy FX)
     CCLabelBMFont* m_brushLabel = nullptr;
     CCLabelBMFont* m_fxLabel = nullptr;
     CCLabelBMFont* m_pixelLabels[64] = {};
@@ -1617,15 +1526,11 @@ protected:
         }
     }
 
-    // ------------------------------------------------------------------------
-    // TAB 1: SONG ANALYZER, MINUTES+SECONDS, 1,000..UNLIMITED OBJECTS & GEN
-    // ------------------------------------------------------------------------
     void buildSongGenTab(CCLayer* page, float cx, float cy) {
         auto menu = CCMenu::create();
         menu->setPosition({ cx, cy });
         page->addChild(menu);
 
-        // Row 1: Minutes + Seconds + Use Full Song + Analyze Song
         auto minLbl = CCLabelBMFont::create("Min:", "goldFont.fnt");
         minLbl->setScale(0.52f);
         minLbl->setPosition({ cx - 196.f, cy + 50.f });
@@ -1660,7 +1565,6 @@ protected:
         analyzeBtn->setPosition({ 145.f, 50.f });
         menu->addChild(analyzeBtn);
 
-        // Row 2: BPM + Max Objects (1,000 .. Unlimited)
         auto bpmLbl = CCLabelBMFont::create("BPM:", "goldFont.fnt");
         bpmLbl->setScale(0.52f);
         bpmLbl->setPosition({ cx - 196.f, cy + 8.f });
@@ -1693,7 +1597,6 @@ protected:
         m_unlimLabel->setPosition({ cx + 158.f, cy + 8.f });
         page->addChild(m_unlimLabel);
 
-        // Row 3: Speed + Size + Auto StartPos + Place Start Pos Here
         auto spdBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Speed >", "goldFont.fnt", "GJ_button_04.png", 0.5f),
             this, menu_selector(EditorSuitePopup::onCycleSpeed)
@@ -1730,7 +1633,6 @@ protected:
         m_startPosLabel->setPosition({ cx + 210.f, cy - 34.f });
         page->addChild(m_startPosLabel);
 
-        // Row 4: Main Generate Player-Level Run + Place StartPos + Audit Transitions
         auto genBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Generate Player-Level Run", "goldFont.fnt", "GJ_button_01.png", 0.58f),
             this, menu_selector(EditorSuitePopup::onGeneratePlayerLevel)
@@ -1753,9 +1655,6 @@ protected:
         menu->addChild(auditBtn);
     }
 
-    // ------------------------------------------------------------------------
-    // TAB 2: CHOOSE WHAT GENERATES (DISABLE DUAL OR ANY MODE YOU DON'T WANT)
-    // ------------------------------------------------------------------------
     void buildModeTogglesTab(CCLayer* page, float cx, float cy) {
         auto menu = CCMenu::create();
         menu->setPosition({ cx, cy });
@@ -1790,9 +1689,6 @@ protected:
         }
     }
 
-    // ------------------------------------------------------------------------
-    // TAB 3: GROUNDWORK, AIR & BG DECO, LIL SIGNS & ROBTOP CLUBSTEP MONSTERS
-    // ------------------------------------------------------------------------
     void buildDecoMonstersTab(CCLayer* page, float cx, float cy) {
         auto menu = CCMenu::create();
         menu->setPosition({ cx, cy });
@@ -1868,9 +1764,6 @@ protected:
         menu->addChild(monsterBtn);
     }
 
-    // ------------------------------------------------------------------------
-    // TAB 4: 8x8 SONG-SYNCED CUSTOM DRAWING CANVAS & CRAZY NON-AI FX
-    // ------------------------------------------------------------------------
     void buildDrawCrazyFXTab(CCLayer* page, float cx, float cy) {
         auto menu = CCMenu::create();
         menu->setPosition({ cx, cy });
@@ -2221,9 +2114,6 @@ public:
     }
 };
 
-// ============================================================================
-// NATIVE GEODE V6 KEYBINDS
-// ============================================================================
 $on_game(Loaded) {
     listenForKeybindSettingPresses("open-suite-bind", [](Keybind const&, bool down, bool repeat, double) {
         if (!down || repeat) return;
