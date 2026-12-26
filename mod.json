@@ -8,9 +8,9 @@
 	},
 	"id": "dev.custom.editor-suite",
 	"name": "Editor Suite",
-	"version": "v2.0.0",
+	"version": "v3.0.0",
 	"developer": "CustomDev",
-	"description": "Physics-verified gameplay generator (9 modes + Flow Mix), Live AI Auto-Verifier, 4-layer 2.2 deco, and auto-wired Group IDs & Color Triggers for GD 2.2091.",
+	"description": "4-Tab GD 2.2091 Editor Suite: 12 reachable gameplay modes (orbs, pads, speeds, Dash/Spider orbs, Full Level), Live AI Auto-Verifier, 4-layer deco, Clubstep Monsters, 2.2 Trigger Rigs, and Reachability Auditor.",
 	"dependencies": {
 		"geode.node-ids": ">=1.20.0"
 	},
@@ -18,14 +18,14 @@
 		"open-suite-bind": {
 			"type": "keybind",
 			"name": "Open Editor Suite",
-			"description": "Opens the Editor Suite popup inside the level editor.",
+			"description": "Opens the 4-Tab Editor Suite popup inside the level editor.",
 			"default": ["Alt+E"],
 			"category": "editor"
 		},
 		"quick-gameplay-bind": {
 			"type": "keybind",
 			"name": "Quick Generate Gameplay",
-			"description": "Generates physics-verified gameplay at the camera center.",
+			"description": "Generates reachable gameplay at the camera center.",
 			"default": ["Alt+G"],
 			"category": "editor"
 		},
