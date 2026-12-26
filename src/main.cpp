@@ -296,9 +296,9 @@ namespace EditorSuiteEngine {
         int songID = 0;
         int audioTrack = 0;
 
-        if (lel && lel->m_levelSettings) {
-            songID = lel->m_levelSettings->m_songID;
-            audioTrack = lel->m_levelSettings->m_audioTrack;
+        if (lel && lel->m_level) {
+            songID = lel->m_level->m_songID;
+            audioTrack = lel->m_level->m_audioTrack;
         }
 
         auto* fileUtils = CCFileUtils::sharedFileUtils();
@@ -341,10 +341,8 @@ namespace EditorSuiteEngine {
         }
 
         if (audioBytes.size() > 4096) {
-            // Estimate duration from compressed audio bitrate (~160 kbps = 20,000 bytes/sec)
             g_songData.durationSec = std::clamp(static_cast<float>(audioBytes.size()) / 20000.f, 15.f, 600.f);
 
-            // Divide audio stream into 25ms windows (40 windows/sec) to extract energy & transients
             size_t numWindows = std::clamp<size_t>(
                 static_cast<size_t>(g_songData.durationSec * 40.f),
                 160,
@@ -375,7 +373,6 @@ namespace EditorSuiteEngine {
                 env[w] /= maxEnv;
             }
 
-            // Compute 16 frequency/time band peaks for the 16-Band Song Equalizer
             for (int b = 0; b < 16; ++b) {
                 size_t startW = (numWindows * b) / 16;
                 size_t endW = std::min(numWindows, (numWindows * (b + 1)) / 16);
@@ -386,13 +383,11 @@ namespace EditorSuiteEngine {
                     : 0.5f;
             }
 
-            // Positive energy flux for onset/transient detection
             std::vector<float> flux(numWindows, 0.f);
             for (size_t w = 1; w < numWindows; ++w) {
                 flux[w] = std::max(0.f, env[w] - env[w - 1]);
             }
 
-            // Autocorrelation BPM detector (75..195 BPM)
             float bestBPM = 130.f;
             double bestScore = -1.0;
             size_t scanLimit = std::min<size_t>(numWindows, 2400);
@@ -412,7 +407,6 @@ namespace EditorSuiteEngine {
             g_songData.detectedBPM = bestBPM;
             g_state.bpm = bestBPM;
 
-            // Locate Beat Drop (strongest sustained energy jump after 4s)
             float bestDropScore = 0.f;
             float dropTime = std::min(15.f, g_songData.durationSec * 0.25f);
             for (size_t w = 160; w + 80 < numWindows; ++w) {
@@ -429,7 +423,6 @@ namespace EditorSuiteEngine {
             }
             g_songData.dropTimeSec = dropTime;
 
-            // Snap beat timestamps to transient peaks
             float beatPeriod = 60.f / bestBPM;
             for (float t = 0.f; t <= g_songData.durationSec; t += beatPeriod) {
                 size_t centerW = static_cast<size_t>(t * 40.f);
@@ -449,7 +442,6 @@ namespace EditorSuiteEngine {
             g_songData.analyzedFromAudio = true;
         }
 
-        // Fallback to editor guidelines or BPM grid if audio file hasn't been downloaded yet
         if (!g_songData.analyzedFromAudio) {
             float bpm = std::clamp(g_state.bpm, 40.f, 320.f);
             float period = 60.f / bpm;
