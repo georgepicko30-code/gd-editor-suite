@@ -49,6 +49,14 @@ enum class SizeMode : int {
     SongMix = 2
 };
 
+enum class SignStyle : int {
+    CuteSmiley = 0,
+    HappyFace = 1,
+    AlertExclaim = 2,
+    ForwardArrow = 3,
+    CustomText = 4
+};
+
 enum class DecoTheme : int {
     CyberNeon = 0,
     Synthwave = 1,
@@ -170,11 +178,12 @@ struct SuiteState {
     int detailChannel = 2;
     int glowChannel = 3;
     int bgDecoChannel = 4;
+    SignStyle signStyle = SignStyle::CuteSmiley;
+    std::string customSignText = "DROP!";
 
     std::array<bool, 64> canvas {};
     DrawBrush brush = DrawBrush::NeonBlock;
     CrazyFXType crazyFX = CrazyFXType::DropShockwaveZoom;
-    std::string customSignText = "DROP!";
     bool canvasInitialized = false;
 };
 
@@ -296,6 +305,17 @@ namespace EditorSuiteEngine {
         return "Normal Size";
     }
 
+    const char* getSignStyleName(SignStyle st) {
+        switch (st) {
+            case SignStyle::CuteSmiley:   return "Smiley (:))";
+            case SignStyle::HappyFace:    return "Happy (^_^)";
+            case SignStyle::AlertExclaim: return "Alert (!)";
+            case SignStyle::ForwardArrow: return "Arrow (->)";
+            case SignStyle::CustomText:   return "Custom Text";
+        }
+        return "Smiley (:))";
+    }
+
     const char* getBrushName(DrawBrush b) {
         switch (b) {
             case DrawBrush::NeonBlock:    return "Neon Block";
@@ -360,10 +380,6 @@ namespace EditorSuiteEngine {
 
     float snap30(float v) {
         return std::round(v / 30.f) * 30.f;
-    }
-
-    float snap15(float v) {
-        return std::round(v / 15.f) * 15.f;
     }
 
     // ========================================================================
@@ -1051,22 +1067,128 @@ namespace EditorSuiteEngine {
         }
     }
 
-    void emitLilSign(BuildStream& bs, float x, float baseY, std::string const& text, int groupID) {
-        if (!bs.canAdd(3)) return;
-        std::string b64 = base64Encode(text);
-        bs.addRaw(fmt::format("1,1753,2,{},3,{},21,{},24,1,25,1,32,0.85,57,{};",
-            x, baseY + 30.f, g_state.detailChannel, groupID), 1);
-        bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,1,25,2,32,1.1,57,{};",
-            x, baseY + 56.f, g_state.detailChannel, groupID), 1);
-        bs.addRaw(fmt::format("1,914,2,{},3,{},31,{},21,{},24,1,25,4,32,0.52,57,{};",
-            x, baseY + 56.f, b64, g_state.glowChannel, groupID), 1);
+    // ========================================================================
+    // WOODEN PLANK LIL SIGN (Matches user's screenshot: notched wood planks +
+    // tilted post + crisp white eyes & curved smile or custom icon/text!)
+    // ========================================================================
+    void emitLilSign(BuildStream& bs, float x, float baseY, std::string const& customText, int groupID, SignStyle styleOverride = SignStyle::CuteSmiley, bool useOverride = false) {
+        if (!bs.canAdd(18)) return;
+
+        SignStyle style = useOverride ? styleOverride : g_state.signStyle;
+        constexpr float kTilt = -3.5f;
+        constexpr float kRad = kTilt * 3.14159265f / 180.f;
+        float cosT = std::cos(kRad);
+        float sinT = std::sin(kRad);
+
+        float cx = x;
+        float cy = baseY + 52.f;
+
+        auto rotX = [&](float dx, float dy) -> float {
+            return cx + (dx * cosT - dy * sinT);
+        };
+        auto rotY = [&](float dx, float dy) -> float {
+            return cy + (dx * sinT + dy * cosT);
+        };
+
+        // Warm wood HSV applied onto detailChannel / baseChannel so planks & post look authentically wooden
+        const char* postHSV  = "25a0.75a0.72a0a0";
+        const char* plankHSV = "28a0.85a0.95a0a0";
+        const char* grainHSV = "22a0.90a0.58a0a0";
+        const char* whiteHSV = "0a0.0a2.0a0a0";
+
+        // 1. Slanted wooden post planted into the ground
+        for (float pdy : { -21.f, -31.f }) {
+            bs.addRaw(fmt::format("1,211,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,1,32,0.22,57,{};",
+                rotX(0.f, pdy), rotY(0.f, pdy), kTilt, g_state.detailChannel, postHSV, groupID), 1);
+        }
+
+        // 2. Three notched horizontal wood planks (top & bottom wider, middle notched inward on both ends)
+        const float topOffsets[5] = { -16.f, -8.f, 0.f, 8.f, 16.f };
+        const float midOffsets[4] = { -12.f, -4.f, 4.f, 12.f };
+
+        for (float dx : topOffsets) {
+            bs.addRaw(fmt::format("1,211,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,2,32,0.36,57,{};",
+                rotX(dx, 10.5f), rotY(dx, 10.5f), kTilt, g_state.detailChannel, plankHSV, groupID), 1);
+        }
+        for (float dx : midOffsets) {
+            bs.addRaw(fmt::format("1,211,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,2,32,0.36,57,{};",
+                rotX(dx, 0.f), rotY(dx, 0.f), kTilt, g_state.detailChannel, plankHSV, groupID), 1);
+        }
+        for (float dx : topOffsets) {
+            bs.addRaw(fmt::format("1,211,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,2,32,0.36,57,{};",
+                rotX(dx, -10.5f), rotY(dx, -10.5f), kTilt, g_state.detailChannel, plankHSV, groupID), 1);
+        }
+
+        // 3. Subtle plank seam & wood-grain streaks
+        for (float seamY : { 5.2f, -5.2f }) {
+            for (float gx : { -9.f, 9.f }) {
+                bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,3,32,0.48,57,{};",
+                    rotX(gx, seamY), rotY(gx, seamY), kTilt, g_state.baseChannel, grainHSV, groupID), 1);
+            }
+        }
+
+        // 4. Crisp white expression / emblem on the wooden signboard
+        if (style == SignStyle::CuteSmiley) {
+            // Exact match to screenshot: two round white eyes + curved white smile!
+            bs.addRaw(fmt::format("1,1764,2,{:.2f},3,{:.2f},21,{},41,1,43,{},24,1,25,5,32,0.28,57,{};",
+                rotX(-9.5f, 5.5f), rotY(-9.5f, 5.5f), g_state.glowChannel, whiteHSV, groupID), 1);
+            bs.addRaw(fmt::format("1,1764,2,{:.2f},3,{:.2f},21,{},41,1,43,{},24,1,25,5,32,0.28,57,{};",
+                rotX(9.5f, 5.5f), rotY(9.5f, 5.5f), g_state.glowChannel, whiteHSV, groupID), 1);
+
+            const float smileXs[5]    = { -10.f, -5.f, 0.f, 5.f, 10.f };
+            const float smileRots[5]  = { -28.f, -14.f, 0.f, 14.f, 28.f };
+            for (int i = 0; i < 5; ++i) {
+                float sx = smileXs[i];
+                float sy = -7.2f + 0.032f * sx * sx;
+                bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.25,57,{};",
+                    rotX(sx, sy), rotY(sx, sy), kTilt + smileRots[i], g_state.glowChannel, whiteHSV, groupID), 1);
+            }
+        } else if (style == SignStyle::HappyFace) {
+            // Happy (^_^) eyes + big smile
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.22,57,{};",
+                rotX(-11.f, 5.5f), rotY(-11.f, 5.5f), kTilt + 32.f, g_state.glowChannel, whiteHSV, groupID), 1);
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.22,57,{};",
+                rotX(-7.f, 5.5f), rotY(-7.f, 5.5f), kTilt - 32.f, g_state.glowChannel, whiteHSV, groupID), 1);
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.22,57,{};",
+                rotX(7.f, 5.5f), rotY(7.f, 5.5f), kTilt + 32.f, g_state.glowChannel, whiteHSV, groupID), 1);
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.22,57,{};",
+                rotX(11.f, 5.5f), rotY(11.f, 5.5f), kTilt - 32.f, g_state.glowChannel, whiteHSV, groupID), 1);
+
+            const float smileXs[5]    = { -10.f, -5.f, 0.f, 5.f, 10.f };
+            const float smileRots[5]  = { -28.f, -14.f, 0.f, 14.f, 28.f };
+            for (int i = 0; i < 5; ++i) {
+                float sx = smileXs[i];
+                float sy = -7.2f + 0.032f * sx * sx;
+                bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.25,57,{};",
+                    rotX(sx, sy), rotY(sx, sy), kTilt + smileRots[i], g_state.glowChannel, whiteHSV, groupID), 1);
+            }
+        } else if (style == SignStyle::AlertExclaim) {
+            // Bold white '!' icon on the wooden sign
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.45,57,{};",
+                rotX(0.f, 4.f), rotY(0.f, 4.f), kTilt + 90.f, g_state.glowChannel, whiteHSV, groupID), 1);
+            bs.addRaw(fmt::format("1,1764,2,{:.2f},3,{:.2f},21,{},41,1,43,{},24,1,25,5,32,0.32,57,{};",
+                rotX(0.f, -7.5f), rotY(0.f, -7.5f), g_state.glowChannel, whiteHSV, groupID), 1);
+        } else if (style == SignStyle::ForwardArrow) {
+            // Crisp white arrow '->' on the wooden sign
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.65,57,{};",
+                rotX(-2.f, 0.f), rotY(-2.f, 0.f), kTilt, g_state.glowChannel, whiteHSV, groupID), 1);
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.36,57,{};",
+                rotX(6.f, 4.f), rotY(6.f, 4.f), kTilt - 38.f, g_state.glowChannel, whiteHSV, groupID), 1);
+            bs.addRaw(fmt::format("1,504,2,{:.2f},3,{:.2f},6,{:.1f},21,{},41,1,43,{},24,1,25,5,32,0.36,57,{};",
+                rotX(6.f, -4.f), rotY(6.f, -4.f), kTilt + 38.f, g_state.glowChannel, whiteHSV, groupID), 1);
+        } else {
+            // Custom text centered right on the wooden signboard
+            std::string b64 = base64Encode(customText.empty() ? "GO!" : customText);
+            bs.addRaw(fmt::format("1,914,2,{:.2f},3,{:.2f},6,{:.1f},31,{},21,{},41,1,43,{},24,1,25,5,32,0.44,57,{};",
+                rotX(0.f, 0.f), rotY(0.f, 0.f), kTilt, b64, g_state.glowChannel, whiteHSV, groupID), 1);
+        }
     }
 
     void emitAirAndBackgroundDeco(BuildStream& bs, float startX, float endX, float baseY, int bgGroup, int airGroup) {
         if (!g_state.allowAirBgDeco || bs.compactMode) return;
 
         for (float bx = startX + 90.f; bx < endX - 90.f; bx += 240.f) {
-            if (!bs.canAdd(6)) break;
+            if (!bs.canAdd(7)) break;
             int towerH = 4 + (static_cast<int>(bx / 240) % 4);
             for (int h = 0; h < towerH; ++h) {
                 bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,-3,25,1,32,1.15,57,{};",
@@ -1074,13 +1196,16 @@ namespace EditorSuiteEngine {
             }
             bs.addRaw(fmt::format("1,467,2,{},3,{},6,0,21,{},24,-3,25,2,32,1.15,57,{};",
                 bx, baseY + 60.f + towerH * 34.f, g_state.bgDecoChannel, bgGroup), 1);
-            bs.addRaw(fmt::format("1,725,2,{},3,{},21,{},24,-3,25,3,32,2.2,57,{};",
-                bx + 120.f, baseY + 225.f, g_state.glowChannel, bgGroup), 1);
+            // Floating music note & cloud accents matching the screenshot's atmosphere
+            bs.addRaw(fmt::format("1,1759,2,{},3,{},21,{},24,-2,25,2,32,1.1,57,{};",
+                bx + 75.f, baseY + 255.f, g_state.bgDecoChannel, bgGroup), 1);
+            bs.addRaw(fmt::format("1,129,2,{},3,{},21,{},24,-2,25,2,32,1.15,57,{};",
+                bx + 150.f, baseY + 285.f, g_state.bgDecoChannel, bgGroup), 1);
         }
 
         for (float ax = startX + 120.f; ax < endX - 120.f; ax += 180.f) {
             if (!bs.canAdd(3)) break;
-            float ay = baseY + 300.f + ((static_cast<int>(ax / 180) % 2) * 30.f);
+            float ay = baseY + 315.f + ((static_cast<int>(ax / 180) % 2) * 30.f);
             bs.addRaw(fmt::format("1,467,2,{},3,{},6,45,21,{},24,1,25,2,32,0.75,57,{};",
                 ax, ay, g_state.detailChannel, airGroup), 1);
             bs.addRaw(fmt::format("1,503,2,{},3,{},21,{},24,1,25,1,32,0.9,57,{};",
@@ -1146,13 +1271,14 @@ namespace EditorSuiteEngine {
         double nextUPerSec,
         bool isMini,
         int modePortalID,
-        const char* signLabel
+        bool isDropSection
     ) {
         for (int b = 0; b < 5; ++b) {
             emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
         }
-        if (signLabel && signLabel[0] != '\0' && !bs.compactMode) {
-            emitLilSign(bs, x, baseY, signLabel, groupID);
+        if (!bs.compactMode) {
+            SignStyle gateSign = isDropSection ? SignStyle::AlertExclaim : SignStyle::CuteSmiley;
+            emitLilSign(bs, x, baseY, "", groupID, gateSign, true);
         }
 
         // Speed portal at x + 30 (ground + mid-air coverage)
@@ -1188,7 +1314,6 @@ namespace EditorSuiteEngine {
         std::mt19937& rng
     ) {
         std::uniform_int_distribution<int> autoPat(0, 2);
-        int step = 0;
 
         while (x + 150.f <= targetEndX && bs.canAdd(6)) {
             float beatDx = std::max(120.f, snap30(static_cast<float>(beatPeriod * uPerSec)));
@@ -1196,7 +1321,6 @@ namespace EditorSuiteEngine {
             int pat = autoPat(rng);
 
             if (pat == 0 && nextX - x >= 150.f) {
-                // Auto Yellow Pad staircase bounce synced to the beat
                 emitCustomGroundColumn(bs, x, baseY, groupID, true);
                 bs.addRaw(fmt::format("1,35,2,{},3,{},57,{};", x, baseY + 20.f, groupID), 1);
                 float midX = x + 60.f;
@@ -1205,7 +1329,6 @@ namespace EditorSuiteEngine {
                 emitPlatformDeck(bs, midX + 60.f, nextX, baseY + 90.f, groupID);
                 emitPlatformDeck(bs, nextX, std::min(targetEndX, nextX + 60.f), baseY, groupID);
             } else if (pat == 1 && nextX - x >= 150.f) {
-                // Auto Blue Gravity Pad ceiling flip & return on next beat
                 emitCustomGroundColumn(bs, x, baseY, groupID, true);
                 bs.addRaw(fmt::format("1,67,2,{},3,{},57,{};", x, baseY + 20.f, groupID), 1);
                 float ceilY = baseY + 150.f;
@@ -1213,7 +1336,6 @@ namespace EditorSuiteEngine {
                 bs.addRaw(fmt::format("1,67,2,{},3,{},6,180,57,{};", nextX - 30.f, ceilY - 20.f, groupID), 1);
                 emitPlatformDeck(bs, nextX, std::min(targetEndX, nextX + 60.f), baseY, groupID);
             } else {
-                // Auto Red Pad high launch onto sky deck
                 emitCustomGroundColumn(bs, x, baseY, groupID, true);
                 bs.addRaw(fmt::format("1,1332,2,{},3,{},57,{};", x, baseY + 20.f, groupID), 1);
                 emitPlatformDeck(bs, x + 60.f, nextX, baseY + 120.f, groupID);
@@ -1222,7 +1344,6 @@ namespace EditorSuiteEngine {
 
             cursorTime += static_cast<double>(nextX - x) / uPerSec;
             x = nextX;
-            ++step;
         }
 
         if (x < targetEndX - 1.f) {
@@ -1256,7 +1377,6 @@ namespace EditorSuiteEngine {
         int maxPat = (g_state.allowOrbsPads && diff.useAdvancedOrbs) ? 4 : (g_state.allowOrbsPads ? 2 : 1);
         std::uniform_int_distribution<int> patDist(0, maxPat);
 
-        // Max spikes that a cube can cleanly clear at current speed
         int speedSafeSpikes = (uPerSec >= 460.0) ? std::min(diff.maxSpikes, 2) : diff.maxSpikes;
         speedSafeSpikes = std::max(1, speedSafeSpikes);
 
@@ -1272,7 +1392,6 @@ namespace EditorSuiteEngine {
             if (nextX - x < 150.f) break;
 
             if (pat == 0) {
-                // Rhythm Spike Jump on the beat with clean landing runway
                 emitPlatformDeck(bs, x, nextX, currentY, groupID);
                 float spikeX = snap30(x + (nextX - x) * 0.45f);
                 int count = (energy >= 0.8f) ? speedSafeSpikes : std::max(1, speedSafeSpikes - 1);
@@ -1282,15 +1401,9 @@ namespace EditorSuiteEngine {
                 cursorTime += static_cast<double>(nextX - x) / uPerSec;
                 x = nextX;
             } else if (pat == 1) {
-                // Beat-synced Step-Up / Step-Down Platforming
                 float nextY = (currentY <= baseY + 30.f) ? (currentY + 60.f) : baseY;
                 float jumpX = snap30(x + 60.f);
                 emitPlatformDeck(bs, x, jumpX, currentY, groupID);
-                if (nextY > currentY && speedSafeSpikes >= 2 && jumpX - x >= 60.f) {
-                    // Decorative indicator pulse on the jump beat
-                    bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};",
-                        jumpX - 15.f, currentY + 45.f, g_state.glowChannel, groupID), 1);
-                }
                 float landX = jumpX + snap30(std::clamp(static_cast<float>(uPerSec * 0.24), 60.f, 120.f));
                 if (landX + 60.f > nextX) landX = nextX - 60.f;
                 emitPlatformDeck(bs, landX, nextX, nextY, groupID);
@@ -1298,10 +1411,9 @@ namespace EditorSuiteEngine {
                 cursorTime += static_cast<double>(nextX - x) / uPerSec;
                 x = nextX;
             } else if (pat == 2) {
-                // Beat-synced Orb Jump over Spike Pit
                 emitPlatformDeck(bs, x, x + 60.f, currentY, groupID);
                 float orbX = snap30(x + 105.f);
-                int orbID = (energy >= 0.85f && diff.useAdvancedOrbs) ? 1333 : 141; // Red Orb on accents, Yellow Orb on normal beats
+                int orbID = (energy >= 0.85f && diff.useAdvancedOrbs) ? 1333 : 141;
                 bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", orbID, orbX, currentY + 60.f, groupID), 1);
 
                 float landX = orbX + snap30(std::clamp(static_cast<float>(uPerSec * 0.25), 90.f, 150.f));
@@ -1312,7 +1424,6 @@ namespace EditorSuiteEngine {
                 cursorTime += static_cast<double>(nextX - x) / uPerSec;
                 x = nextX;
             } else if (pat == 3) {
-                // Pink Pad -> Blue Gravity Orb Ceiling Flip (Hard+ player combo!)
                 emitPlatformDeck(bs, x, x + 60.f, baseY, groupID);
                 bs.addRaw(fmt::format("1,140,2,{},3,{},57,{};", x + 30.f, baseY + 20.f, groupID), 1);
                 float blueX = x + snap30(std::clamp(static_cast<float>(uPerSec * 0.26), 90.f, 150.f));
@@ -1327,7 +1438,6 @@ namespace EditorSuiteEngine {
                 cursorTime += static_cast<double>(dropLandEnd - x) / uPerSec;
                 x = dropLandEnd;
             } else {
-                // Green Orb / Black Orb Slam onto Low Platform (Demon player combo!)
                 emitPlatformDeck(bs, x, x + 60.f, baseY + 60.f, groupID);
                 float orbX = x + 105.f;
                 bs.addRaw(fmt::format("1,1023,2,{},3,{},57,{};", orbX, baseY + 105.f, groupID), 1);
@@ -1364,7 +1474,6 @@ namespace EditorSuiteEngine {
         if (isMini) gap += 15.f;
         bool isAuto = (g_state.difficulty == LevelDifficulty::Auto);
 
-        // 3-block flat entry corridor so Wave never clips on portal exit
         for (int e = 0; e < 3 && x + 30.f <= targetEndX && bs.canAdd(2); ++e) {
             emitCustomGroundColumn(bs, x, baseY, groupID, false);
             bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, baseY + gap + 30.f, groupID), 1);
@@ -1378,7 +1487,6 @@ namespace EditorSuiteEngine {
         float currentY = baseY + 30.f;
         std::uniform_int_distribution<int> dirDist(0, 1);
         int leg = 0;
-
         int blocksPerBeat = std::clamp(static_cast<int>(std::round((beatPeriod * uPerSec) / 30.0)), 2, 5);
 
         while (x + blocksPerBeat * 30.f <= targetEndX && bs.canAdd(6)) {
@@ -1398,7 +1506,6 @@ namespace EditorSuiteEngine {
 
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, floorY, floorRot, groupID), 1);
                 if (isAuto) {
-                    // D-block lets the wave slide automatically along the slopes without dying!
                     bs.addRaw(fmt::format("1,1756,2,{},3,{},57,{};", x, floorY, groupID), 1);
                     bs.addRaw(fmt::format("1,1756,2,{},3,{},57,{};", x, ceilY, groupID), 1);
                 } else {
@@ -1451,7 +1558,6 @@ namespace EditorSuiteEngine {
         float ceilY = baseY + gap;
         std::uniform_int_distribution<int> shiftDist(-1, 1);
 
-        // Give Ship/UFO/Swing generous horizontal spacing per beat hurdle so flying feels smooth & player-like
         float beatStep = snap30(std::max(210.f, static_cast<float>(beatPeriod * uPerSec)));
         int idx = 0;
 
@@ -1490,11 +1596,9 @@ namespace EditorSuiteEngine {
             float midY = snap30((floorY + ceilY) * 0.5f);
 
             if (modeID == 1933) {
-                // Swing: central floating hazard on beat so player flips smoothly above/below
                 bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", hazardX, midY, groupID), 1);
                 bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};", hazardX, midY, g_state.glowChannel, groupID), 1);
             } else if (idx % 3 == 1 && g_state.allowOrbsPads) {
-                // Beat-synced Orb Ring in flight
                 int orbID = (modeID == 111) ? 1022 : 141;
                 bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", orbID, hazardX, midY, groupID), 1);
                 bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", hazardX, floorY + 30.f, groupID), 1);
@@ -1545,8 +1649,8 @@ namespace EditorSuiteEngine {
 
         float ceilY = baseY + 150.f;
         float minStep = (modeID == 1331)
-            ? snap30(std::max(150.f, static_cast<float>(beatPeriod * uPerSec)))  // Spider teleports instantly on beats
-            : snap30(std::max(180.f, static_cast<float>(beatPeriod * uPerSec))); // Ball needs crossing time
+            ? snap30(std::max(150.f, static_cast<float>(beatPeriod * uPerSec)))
+            : snap30(std::max(180.f, static_cast<float>(beatPeriod * uPerSec)));
 
         int idx = 0;
         while (x + minStep <= targetEndX && bs.canAdd(6)) {
@@ -1561,11 +1665,9 @@ namespace EditorSuiteEngine {
 
             float clickX = snap30(x + (segEnd - x) * 0.45f);
             if (idx % 2 == 0) {
-                // Spike on floor -> click on beat flips to ceiling!
                 bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", clickX + 30.f, baseY + 30.f, groupID), 1);
                 bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};", clickX, baseY + 45.f, g_state.glowChannel, groupID), 1);
             } else {
-                // Spike on ceiling -> click on beat flips back to floor!
                 bs.addRaw(fmt::format("1,8,2,{},3,{},6,180,57,{};", clickX + 30.f, ceilY - 30.f, groupID), 1);
                 bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};", clickX, ceilY - 45.f, g_state.glowChannel, groupID), 1);
             }
@@ -1648,7 +1750,6 @@ namespace EditorSuiteEngine {
         float midFloorY = baseY + 120.f;
         float topCeilY  = baseY + 240.f;
         float step = snap30(std::max(180.f, static_cast<float>(beatPeriod * uPerSec)));
-        int idx = 0;
 
         while (x + step + 90.f <= targetEndX && bs.canAdd(8)) {
             float segEnd = std::min(targetEndX - 60.f, x + step);
@@ -1663,10 +1764,8 @@ namespace EditorSuiteEngine {
 
             cursorTime += static_cast<double>(segEnd - x) / uPerSec;
             x = segEnd;
-            ++idx;
         }
 
-        // Cleanly exit Dual mode before next section
         bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 45.f, groupID), 1);
         bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 135.f, groupID), 1);
         if (x < targetEndX - 1.f) {
@@ -1690,7 +1789,6 @@ namespace EditorSuiteEngine {
         bs.addRaw(fmt::format("1,899,2,{},3,{},7,{},8,{},9,{},10,0.15,23,{},35,0.65;",
             x0, y + 90.f, pal.bgR + 24, pal.bgG + 28, pal.bgB + 42, g_state.bgDecoChannel), 1);
 
-        // ALWAYS sync color pulses & camera beat zooms with the music
         for (size_t i = 0; i < beatXs.size(); ++i) {
             if (!bs.canAdd(2)) break;
             float bx = snap30(beatXs[i]);
@@ -1727,21 +1825,6 @@ namespace EditorSuiteEngine {
         return pool;
     }
 
-    const char* getModeShortSign(int modePortalID) {
-        switch (modePortalID) {
-            case 12:   return "GO!";
-            case 13:   return "FLY";
-            case 47:   return "FLIP";
-            case 111:  return "TAP";
-            case 660:  return "WAVE";
-            case 749:  return "HOLD";
-            case 1331: return "WARP";
-            case 1933: return "SWING";
-            case 286:  return "DUAL";
-        }
-        return "SYNC";
-    }
-
     struct GenSummary {
         int mainGroup = 0;
         int placedObjects = 0;
@@ -1753,7 +1836,6 @@ namespace EditorSuiteEngine {
         GenSummary summary;
         if (!ui || !ui->m_editorLayer) return summary;
 
-        // ALWAYS analyze & sync to the active music before generating
         analyzeLevelSongAudio(ui->m_editorLayer, false, false);
 
         int mainGroup = findNextFreeGroupID(ui->m_editorLayer);
@@ -1829,9 +1911,6 @@ namespace EditorSuiteEngine {
             int modePortal = (g_state.difficulty == LevelDifficulty::Auto && p % 2 == 0)
                 ? 12
                 : pool[p % pool.size()];
-            const char* signText = (g_state.difficulty == LevelDifficulty::Auto)
-                ? "AUTO"
-                : (isDropSection ? "DROP!" : getModeShortSign(modePortal));
 
             double gateTime = (30.0 / currentUPerSec) + (120.0 / nextUPerSec);
             if (remSec <= gateTime + 0.25) {
@@ -1844,7 +1923,7 @@ namespace EditorSuiteEngine {
 
             emitCleanTransitionGate(
                 bs, x, cursorTime, currentUPerSec,
-                baseY, mainGroup, spdPortal, nextUPerSec, useMini, modePortal, signText
+                baseY, mainGroup, spdPortal, nextUPerSec, useMini, modePortal, isDropSection
             );
 
             elapsedSec = cursorTime - startSongTime;
@@ -1892,7 +1971,8 @@ namespace EditorSuiteEngine {
             ++p;
         }
 
-        emitLilSign(bs, x, baseY, "GG!", mainGroup);
+        // Cute Happy (^_^) Wooden Sign at the finish!
+        emitLilSign(bs, x, baseY, "GG!", mainGroup, SignStyle::HappyFace, true);
         for (int b = 0; b < 5; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, mainGroup, false);
 
         emitAirAndBackgroundDeco(bs, startX, x, baseY, bgGroup, airGroup);
@@ -2004,7 +2084,7 @@ namespace EditorSuiteEngine {
         bs.budget = std::clamp(g_state.maxObjects, 1000, 999999);
         bs.unlimited = g_state.unlimitedObjects;
 
-        emitLilSign(bs, x, 105.f, text.empty() ? "GO!" : text, gid);
+        emitLilSign(bs, x, 105.f, text.empty() ? "GO!" : text, gid, g_state.signStyle, false);
         ui->pasteObjects(bs.ss.str(), false, false);
         return gid;
     }
@@ -2494,6 +2574,7 @@ protected:
 
     CCLabelBMFont* m_themeLabel = nullptr;
     CCLabelBMFont* m_chLabel = nullptr;
+    CCLabelBMFont* m_signStyleLabel = nullptr;
     TextInput* m_signTextInput = nullptr;
 
     CCLabelBMFont* m_brushLabel = nullptr;
@@ -2508,7 +2589,7 @@ protected:
             EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, false);
         }
 
-        this->setTitle("Editor Suite v5.3 — 11 Difficulties & Beat-Synced Gameplay");
+        this->setTitle("Editor Suite v5.4 — Wooden Signs & Beat-Synced Builder");
 
         auto winSize = m_mainLayer->getContentSize();
         float cx = winSize.width / 2.f;
@@ -2518,7 +2599,7 @@ protected:
         navMenu->setPosition({ cx, winSize.height - 43.f });
         m_mainLayer->addChild(navMenu, 5);
 
-        const char* tabNames[4] = { "1. Song & Gen", "2. Modes & Style", "3. Deco & Monsters", "4. Draw & Crazy FX" };
+        const char* tabNames[4] = { "1. Song & Gen", "2. Modes & Style", "3. Deco & Signs", "4. Draw & Crazy FX" };
         for (int t = 0; t < 4; ++t) {
             auto spr = ButtonSprite::create(tabNames[t], "goldFont.fnt", "GJ_button_04.png", 0.49f);
             auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(EditorSuitePopup::onSelectTab));
@@ -2600,7 +2681,6 @@ protected:
         menu->setPosition({ cx, cy });
         page->addChild(menu);
 
-        // Row 1: Exact Length (min:sec) + Full Song Len + Sync Music
         auto lenLbl = CCLabelBMFont::create("Len:", "goldFont.fnt");
         lenLbl->setScale(0.5f);
         lenLbl->setPosition({ cx - 202.f, cy + 58.f });
@@ -2635,7 +2715,6 @@ protected:
         analyzeBtn->setPosition({ 116.f, 58.f });
         menu->addChild(analyzeBtn);
 
-        // Row 2: MP3 Browser & Importer
         auto mp3Lbl = CCLabelBMFont::create("MP3:", "goldFont.fnt");
         mp3Lbl->setScale(0.5f);
         mp3Lbl->setPosition({ cx - 202.f, cy + 22.f });
@@ -2662,7 +2741,6 @@ protected:
         importMp3Btn->setPosition({ 156.f, 22.f });
         menu->addChild(importMp3Btn);
 
-        // Row 3: 11 Difficulties (Auto -> Extreme Demon) + Speed
         auto diffBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Diff >", "goldFont.fnt", "GJ_button_05.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onCycleDifficulty)
@@ -2687,7 +2765,6 @@ protected:
         m_speedLabel->setPosition({ cx + 148.f, cy - 14.f });
         page->addChild(m_speedLabel);
 
-        // Row 4: Size + StartPos + Max Obj + Unlimited
         auto sizeBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Size >", "goldFont.fnt", "GJ_button_04.png", 0.46f),
             this, menu_selector(EditorSuitePopup::onCycleSize)
@@ -2729,7 +2806,6 @@ protected:
         m_unlimLabel->setPosition({ cx + 195.f, cy - 50.f });
         page->addChild(m_unlimLabel);
 
-        // Row 5: Primary Actions
         auto genBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Generate Player-Level Run", "goldFont.fnt", "GJ_button_01.png", 0.56f),
             this, menu_selector(EditorSuitePopup::onGeneratePlayerLevel)
@@ -2792,72 +2868,80 @@ protected:
         page->addChild(menu);
 
         auto themeBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Theme >", "goldFont.fnt", "GJ_button_05.png", 0.54f),
+            ButtonSprite::create("Theme >", "goldFont.fnt", "GJ_button_05.png", 0.52f),
             this, menu_selector(EditorSuitePopup::onCycleTheme)
         );
-        themeBtn->setPosition({ -158.f, 48.f });
+        themeBtn->setPosition({ -158.f, 50.f });
         menu->addChild(themeBtn);
 
         m_themeLabel = CCLabelBMFont::create("", "bigFont.fnt");
         m_themeLabel->setScale(0.34f);
-        m_themeLabel->setPosition({ cx - 55.f, cy + 48.f });
+        m_themeLabel->setPosition({ cx - 55.f, cy + 50.f });
         page->addChild(m_themeLabel);
 
         auto chBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Channels +", "goldFont.fnt", "GJ_button_05.png", 0.54f),
+            ButtonSprite::create("Channels +", "goldFont.fnt", "GJ_button_05.png", 0.52f),
             this, menu_selector(EditorSuitePopup::onCycleChannels)
         );
-        chBtn->setPosition({ 65.f, 48.f });
+        chBtn->setPosition({ 65.f, 50.f });
         menu->addChild(chBtn);
 
         m_chLabel = CCLabelBMFont::create("", "bigFont.fnt");
         m_chLabel->setScale(0.33f);
-        m_chLabel->setPosition({ cx + 165.f, cy + 48.f });
+        m_chLabel->setPosition({ cx + 165.f, cy + 50.f });
         page->addChild(m_chLabel);
 
         auto decoBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Ground & Block Deco", "goldFont.fnt", "GJ_button_01.png", 0.54f),
+            ButtonSprite::create("Ground & Block Deco", "goldFont.fnt", "GJ_button_01.png", 0.52f),
             this, menu_selector(EditorSuitePopup::onApplyGroundBlockDeco)
         );
-        decoBtn->setPosition({ -105.f, 4.f });
+        decoBtn->setPosition({ -105.f, 10.f });
         menu->addChild(decoBtn);
 
         auto airBgBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Add Air & BG Deco", "goldFont.fnt", "GJ_button_02.png", 0.54f),
+            ButtonSprite::create("Add Air & BG Deco", "goldFont.fnt", "GJ_button_02.png", 0.52f),
             this, menu_selector(EditorSuitePopup::onAddAirBgDeco)
         );
-        airBgBtn->setPosition({ 105.f, 4.f });
+        airBgBtn->setPosition({ 105.f, 10.f });
         menu->addChild(airBgBtn);
 
-        auto signLbl = CCLabelBMFont::create("Lil Sign:", "goldFont.fnt");
-        signLbl->setScale(0.5f);
-        signLbl->setPosition({ cx - 172.f, cy - 40.f });
-        page->addChild(signLbl);
+        // Wooden Plank Lil Sign Row (Smiley (:)), Happy (^_^), Alert (!), Arrow (->), Custom Text)
+        auto signStyleBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Sign >", "goldFont.fnt", "GJ_button_05.png", 0.48f),
+            this, menu_selector(EditorSuitePopup::onCycleSignStyle)
+        );
+        signStyleBtn->setPosition({ -172.f, -32.f });
+        menu->addChild(signStyleBtn);
 
-        m_signTextInput = TextInput::create(96.f, "DROP!");
-        m_signTextInput->setPosition({ cx - 92.f, cy - 40.f });
+        m_signStyleLabel = CCLabelBMFont::create("", "bigFont.fnt");
+        m_signStyleLabel->setScale(0.31f);
+        m_signStyleLabel->setPosition({ cx - 94.f, cy - 32.f });
+        page->addChild(m_signStyleLabel);
+
+        m_signTextInput = TextInput::create(74.f, "DROP!");
+        m_signTextInput->setPosition({ cx + 4.f, cy - 32.f });
         m_signTextInput->setString(g_state.customSignText);
         page->addChild(m_signTextInput);
 
         auto spawnSignBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Place Lil Sign", "goldFont.fnt", "GJ_button_04.png", 0.5f),
+            ButtonSprite::create("Place Wood Sign", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onSpawnLilSign)
         );
-        spawnSignBtn->setPosition({ 25.f, -40.f });
+        spawnSignBtn->setPosition({ 132.f, -32.f });
         menu->addChild(spawnSignBtn);
 
         auto eqBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("16-Band Song EQ", "goldFont.fnt", "GJ_button_02.png", 0.5f),
+            ButtonSprite::create("16-Band Song EQ", "goldFont.fnt", "GJ_button_02.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onSpawnSongEQ)
         );
-        eqBtn->setPosition({ 152.f, -40.f });
+        eqBtn->setPosition({ -125.f, -78.f });
         menu->addChild(eqBtn);
 
         auto monsterBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Spawn RobTop Clubstep Monster (Beat-Chomp)", "goldFont.fnt", "GJ_button_04.png", 0.54f),
+            ButtonSprite::create("Spawn Clubstep Monster", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onSpawnClubstepMonster)
         );
-        monsterBtn->setPosition({ 0.f, -86.f });
+        monsterBtn->setPosition({ 82.f, -78.f });
         menu->addChild(monsterBtn);
     }
 
@@ -2987,6 +3071,7 @@ protected:
 
         m_themeLabel->setString(EditorSuiteEngine::getThemePalette(g_state.theme).name);
         m_chLabel->setString(fmt::format("C{}/C{}/C{}", g_state.baseChannel, g_state.detailChannel, g_state.glowChannel).c_str());
+        if (m_signStyleLabel) m_signStyleLabel->setString(EditorSuiteEngine::getSignStyleName(g_state.signStyle));
 
         if (m_brushLabel) m_brushLabel->setString(EditorSuiteEngine::getBrushName(g_state.brush));
         if (m_fxLabel) m_fxLabel->setString(EditorSuiteEngine::getCrazyFXName(g_state.crazyFX));
@@ -3153,6 +3238,11 @@ protected:
         refreshAllLabels();
     }
 
+    void onCycleSignStyle(CCObject*) {
+        g_state.signStyle = static_cast<SignStyle>((static_cast<int>(g_state.signStyle) + 1) % 5);
+        refreshAllLabels();
+    }
+
     void onApplyGroundBlockDeco(CCObject*) {
         syncInputsToState();
         int gid = EditorSuiteEngine::applySawFreeGroundAndBlockDeco(m_editorUI);
@@ -3175,7 +3265,8 @@ protected:
         syncInputsToState();
         int gid = EditorSuiteEngine::spawnLilSignAtCamera(m_editorUI, g_state.customSignText);
         if (gid > 0) {
-            Notification::create(fmt::format("Spawned Lil Sign '{}' (Group #{})", g_state.customSignText, gid), NotificationIcon::Success)->show();
+            Notification::create(fmt::format("Placed Wooden Sign ({}, Group #{})",
+                EditorSuiteEngine::getSignStyleName(g_state.signStyle), gid), NotificationIcon::Success)->show();
             this->onClose(nullptr);
         }
     }
