@@ -20,6 +20,20 @@
 
 using namespace geode::prelude;
 
+enum class LevelDifficulty : int {
+    Auto = 0,
+    Easy = 1,
+    Normal = 2,
+    Hard = 3,
+    Harder = 4,
+    Insane = 5,
+    EasyDemon = 6,
+    MediumDemon = 7,
+    HardDemon = 8,
+    InsaneDemon = 9,
+    ExtremeDemon = 10
+};
+
 enum class SpeedMode : int {
     Speed1x = 0,
     Speed2x = 1,
@@ -59,6 +73,32 @@ enum class CrazyFXType : int {
     BossCoreArena = 4
 };
 
+struct DifficultyConfig {
+    const char* name;
+    ccColor3B color;
+    int maxSpikes;
+    float waveGap;
+    float flightGap;
+    float minClickIntervalSec;
+    bool useSubBeatsOnDrop;
+    bool useAdvancedOrbs;
+    SpeedMode defaultDropSpeed;
+};
+
+static constexpr std::array<DifficultyConfig, 11> kDifficulties {{
+    { "Auto (1*)",     { 100, 235, 255 }, 0, 180.f, 240.f, 0.42f, false, false, SpeedMode::Speed2x },
+    { "Easy (2*)",     { 110, 185, 255 }, 1, 240.f, 270.f, 0.65f, false, false, SpeedMode::Speed1x },
+    { "Normal (3*)",   { 105, 245, 130 }, 1, 210.f, 255.f, 0.52f, false, false, SpeedMode::Speed2x },
+    { "Hard (4*)",     { 255, 225, 95  }, 2, 195.f, 240.f, 0.44f, false, true,  SpeedMode::Speed2x },
+    { "Harder (5*)",   { 255, 160, 75  }, 2, 180.f, 225.f, 0.38f, false, true,  SpeedMode::Speed2x },
+    { "Insane (6-7*)", { 255, 105, 220 }, 3, 165.f, 210.f, 0.33f, true,  true,  SpeedMode::Speed3x },
+    { "Easy Demon",    { 255, 85,  105 }, 3, 150.f, 195.f, 0.29f, true,  true,  SpeedMode::Speed3x },
+    { "Medium Demon",  { 255, 65,  80  }, 3, 150.f, 180.f, 0.26f, true,  true,  SpeedMode::Speed3x },
+    { "Hard Demon",    { 245, 45,  55  }, 3, 135.f, 180.f, 0.23f, true,  true,  SpeedMode::Speed4x },
+    { "Insane Demon",  { 230, 30,  45  }, 3, 135.f, 165.f, 0.20f, true,  true,  SpeedMode::Speed4x },
+    { "Extreme Demon", { 255, 20,  35  }, 3, 120.f, 150.f, 0.17f, true,  true,  SpeedMode::Speed4x }
+}};
+
 struct ThemePalette {
     const char* name;
     int baseR, baseG, baseB;
@@ -79,7 +119,7 @@ static constexpr std::array<ThemePalette, 6> kThemes {{
 
 struct SongAnalysisData {
     bool analyzedFromAudio = false;
-    std::string songTitle = "Unanalyzed (Using BPM)";
+    std::string songTitle = "Active Song";
     int importedSongID = 0;
     float detectedBPM = 130.f;
     double durationSec = 60.0;
@@ -102,12 +142,12 @@ struct SuiteState {
     int lengthMin = 0;
     int lengthSec = 30;
     float bpm = 130.f;
-    bool songSync = true;
     std::string customMp3Path = "";
 
-    int maxObjects = 25000;
+    int maxObjects = 30000;
     bool unlimitedObjects = false;
 
+    LevelDifficulty difficulty = LevelDifficulty::Hard;
     SpeedMode speedMode = SpeedMode::SongAuto;
     SizeMode sizeMode = SizeMode::Normal;
     bool placeStartPos = false;
@@ -204,6 +244,11 @@ namespace EditorSuiteEngine {
     std::string formatMinutesSeconds(double totalSec) {
         int rounded = std::max(0, static_cast<int>(std::round(totalSec)));
         return fmt::format("{}:{:02d}", rounded / 60, rounded % 60);
+    }
+
+    const DifficultyConfig& getDifficultyConfig(LevelDifficulty diff) {
+        int idx = std::clamp(static_cast<int>(diff), 0, static_cast<int>(kDifficulties.size()) - 1);
+        return kDifficulties[idx];
     }
 
     const char* getSpeedName(SpeedMode sm) {
@@ -315,6 +360,10 @@ namespace EditorSuiteEngine {
 
     float snap30(float v) {
         return std::round(v / 30.f) * 30.f;
+    }
+
+    float snap15(float v) {
+        return std::round(v / 15.f) * 15.f;
     }
 
     // ========================================================================
@@ -869,19 +918,24 @@ namespace EditorSuiteEngine {
             g_songData.dropTimeSec = dropTime;
 
             float beatPeriod = 60.f / bestBPM;
-            for (double t = 0.0; t <= g_songData.durationSec; t += beatPeriod) {
+            for (double t = 0.0; t <= g_songData.durationSec + 30.0; t += beatPeriod) {
                 size_t centerW = static_cast<size_t>(t * 40.0);
-                size_t bestW = std::min(numWindows - 1, centerW);
-                float peakE = env[bestW];
-                for (int off = -2; off <= 2; ++off) {
-                    int cw = static_cast<int>(centerW) + off;
-                    if (cw >= 0 && static_cast<size_t>(cw) < flux.size() && flux[cw] > 0.08f) {
-                        bestW = static_cast<size_t>(cw);
-                        peakE = std::max(peakE, env[bestW]);
+                if (centerW < numWindows) {
+                    size_t bestW = centerW;
+                    float peakE = env[bestW];
+                    for (int off = -2; off <= 2; ++off) {
+                        int cw = static_cast<int>(centerW) + off;
+                        if (cw >= 0 && static_cast<size_t>(cw) < flux.size() && flux[cw] > 0.08f) {
+                            bestW = static_cast<size_t>(cw);
+                            peakE = std::max(peakE, env[bestW]);
+                        }
                     }
+                    g_songData.beatTimes.push_back(static_cast<float>(bestW) * 0.025f);
+                    g_songData.beatEnergies.push_back(std::clamp(peakE, 0.25f, 1.0f));
+                } else {
+                    g_songData.beatTimes.push_back(static_cast<float>(t));
+                    g_songData.beatEnergies.push_back(0.75f);
                 }
-                g_songData.beatTimes.push_back(static_cast<float>(bestW) * 0.025f);
-                g_songData.beatEnergies.push_back(std::clamp(peakE, 0.25f, 1.0f));
             }
 
             g_songData.analyzedFromAudio = true;
@@ -922,7 +976,7 @@ namespace EditorSuiteEngine {
             Notification::create(
                 fmt::format("{}{} ({}): {:.0f} BPM | Drop @{:.1f}s",
                     g_songData.importedSongID > 0 ? fmt::format("Imported #{} ", g_songData.importedSongID) : "",
-                    g_songData.analyzedFromAudio ? "Analyzed" : "BPM Sync",
+                    g_songData.analyzedFromAudio ? "Music Synced" : "BPM Synced",
                     formatMinutesSeconds(g_songData.durationSec),
                     g_songData.detectedBPM,
                     g_songData.dropTimeSec
@@ -933,10 +987,18 @@ namespace EditorSuiteEngine {
         return g_songData.analyzedFromAudio;
     }
 
+    float getEnergyAtSongTime(double tSec) {
+        if (g_songData.beatTimes.empty()) return 0.75f;
+        auto it = std::lower_bound(g_songData.beatTimes.begin(), g_songData.beatTimes.end(), static_cast<float>(tSec));
+        size_t idx = static_cast<size_t>(std::distance(g_songData.beatTimes.begin(), it));
+        if (idx >= g_songData.beatEnergies.size()) idx = g_songData.beatEnergies.size() - 1;
+        return g_songData.beatEnergies[idx];
+    }
+
     struct BuildStream {
         std::ostringstream ss;
         int count = 0;
-        int budget = 25000;
+        int budget = 30000;
         bool unlimited = false;
         bool compactMode = false;
 
@@ -973,8 +1035,24 @@ namespace EditorSuiteEngine {
         }
     }
 
+    void emitPlatformDeck(BuildStream& bs, float startX, float endX, float topY, int groupID) {
+        for (float x = startX; x < endX - 1.f && bs.canAdd(1); x += 30.f) {
+            bool trim = (static_cast<int>(std::round(x / 30.f)) % 2 == 0);
+            emitCustomGroundColumn(bs, x, topY, groupID, trim);
+        }
+    }
+
+    void emitSpikeCluster(BuildStream& bs, float x, float surfaceBlockCenterY, int spikeCount, bool upsideDown, int groupID) {
+        int rot = upsideDown ? 180 : 0;
+        float sy = upsideDown ? (surfaceBlockCenterY - 30.f) : (surfaceBlockCenterY + 30.f);
+        for (int i = 0; i < spikeCount; ++i) {
+            if (!bs.canAdd(1)) break;
+            bs.addRaw(fmt::format("1,8,2,{},3,{},6,{},57,{};", x + i * 30.f, sy, rot, groupID), 1);
+        }
+    }
+
     void emitLilSign(BuildStream& bs, float x, float baseY, std::string const& text, int groupID) {
-        if (!bs.canAdd(4)) return;
+        if (!bs.canAdd(3)) return;
         std::string b64 = base64Encode(text);
         bs.addRaw(fmt::format("1,1753,2,{},3,{},21,{},24,1,25,1,32,0.85,57,{};",
             x, baseY + 30.f, g_state.detailChannel, groupID), 1);
@@ -1002,7 +1080,7 @@ namespace EditorSuiteEngine {
 
         for (float ax = startX + 120.f; ax < endX - 120.f; ax += 180.f) {
             if (!bs.canAdd(3)) break;
-            float ay = baseY + 285.f + ((static_cast<int>(ax / 180) % 2) * 30.f);
+            float ay = baseY + 300.f + ((static_cast<int>(ax / 180) % 2) * 30.f);
             bs.addRaw(fmt::format("1,467,2,{},3,{},6,45,21,{},24,1,25,2,32,0.75,57,{};",
                 ax, ay, g_state.detailChannel, airGroup), 1);
             bs.addRaw(fmt::format("1,503,2,{},3,{},21,{},24,1,25,1,32,0.9,57,{};",
@@ -1057,100 +1135,243 @@ namespace EditorSuiteEngine {
         }
     }
 
-    // Portals placed at baseY + 45 (ground level, Y=150) AND baseY + 135 (aerial level, Y=240)
-    // so the player NEVER passes under or over a transition portal regardless of mode or StartPos!
-    void emitCleanTransitionGate(BuildStream& bs, float& x, float baseY, int groupID, int speedPortalID, bool isMini, int modePortalID, const char* signLabel) {
+    void emitCleanTransitionGate(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        double& currentUPerSec,
+        float baseY,
+        int groupID,
+        int speedPortalID,
+        double nextUPerSec,
+        bool isMini,
+        int modePortalID,
+        const char* signLabel
+    ) {
         for (int b = 0; b < 5; ++b) {
             emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
         }
         if (signLabel && signLabel[0] != '\0' && !bs.compactMode) {
             emitLilSign(bs, x, baseY, signLabel, groupID);
         }
-        // Speed portal (ground + mid-air coverage)
+
+        // Speed portal at x + 30 (ground + mid-air coverage)
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", speedPortalID, x + 30.f, baseY + 45.f, groupID), 1);
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", speedPortalID, x + 30.f, baseY + 135.f, groupID), 1);
 
-        // Size portal (ground + mid-air coverage)
+        // Size portal at x + 60 (ground + mid-air coverage)
         int sizeID = isMini ? 101 : 99;
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", sizeID, x + 60.f, baseY + 45.f, groupID), 1);
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", sizeID, x + 60.f, baseY + 135.f, groupID), 1);
 
-        // Gamemode portal (ground + mid-air coverage)
+        // Gamemode portal at x + 90 (ground + mid-air coverage)
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", modePortalID, x + 90.f, baseY + 45.f, groupID), 1);
         bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", modePortalID, x + 90.f, baseY + 135.f, groupID), 1);
 
+        cursorTime += (30.0 / currentUPerSec) + (120.0 / nextUPerSec);
+        currentUPerSec = nextUPerSec;
         x += 150.f;
     }
 
-    void emitPlayerCube(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec, std::mt19937& rng) {
-        float safeGap = snap30(std::clamp(uPerSec * 0.22f, 60.f, 150.f));
-        std::uniform_int_distribution<int> patDist(0, g_state.allowOrbsPads ? 3 : 1);
+    // ========================================================================
+    // BEAT-SYNCED PLAYER-LEVEL GAMEMODE GENERATORS (AUTO TO EXTREME DEMON)
+    // ========================================================================
+    void emitBeatSyncedAuto(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        float targetEndX,
+        float baseY,
+        int groupID,
+        double uPerSec,
+        double beatPeriod,
+        std::mt19937& rng
+    ) {
+        std::uniform_int_distribution<int> autoPat(0, 2);
+        int step = 0;
 
-        while (x + 240.f <= targetEndX && bs.canAdd(8)) {
-            int pat = patDist(rng);
-            if (pat == 0 && x + safeGap * 3.f + 330.f <= targetEndX) {
+        while (x + 150.f <= targetEndX && bs.canAdd(6)) {
+            float beatDx = std::max(120.f, snap30(static_cast<float>(beatPeriod * uPerSec)));
+            float nextX = std::min(targetEndX, x + beatDx);
+            int pat = autoPat(rng);
+
+            if (pat == 0 && nextX - x >= 150.f) {
+                // Auto Yellow Pad staircase bounce synced to the beat
                 emitCustomGroundColumn(bs, x, baseY, groupID, true);
-                emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, false);
-                float x1 = x + safeGap;
-                for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, x1 + b * 30.f, baseY + 30.f, groupID, b == 1);
-                float x2 = x1 + 60.f + safeGap;
-                for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, x2 + b * 30.f, baseY + 60.f, groupID, b == 1);
-                float x3 = x2 + 90.f + safeGap;
-                for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, x3 + b * 30.f, baseY, groupID, b == 1);
-                x = x3 + 90.f;
-            } else if (pat == 1) {
-                int blocks = static_cast<int>(safeGap / 30.f) + 5;
-                if (x + blocks * 30.f > targetEndX) break;
-                for (int b = 0; b < blocks; ++b) {
-                    emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, b % 2 == 0);
-                }
-                bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", x + 60.f, baseY + 30.f, groupID), 1);
-                if (uPerSec >= 380.f) {
-                    bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", x + 90.f, baseY + 30.f, groupID), 1);
-                }
-                x += blocks * 30.f;
-            } else if (pat == 2 && x + safeGap * 2.f + 330.f <= targetEndX) {
-                emitCustomGroundColumn(bs, x, baseY, groupID, false);
-                emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
-                bs.addRaw(fmt::format("1,35,2,{},3,{},57,{};", x + 30.f, baseY + 15.f, groupID), 1);
-                float orbX = x + 30.f + snap30(uPerSec * 0.25f);
-                bs.addRaw(fmt::format("1,141,2,{},3,{},57,{};", orbX, baseY + 105.f, groupID), 1);
-                float platX = orbX + safeGap;
-                for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, platX + b * 30.f, baseY + 90.f, groupID, b == 1);
-                float landX = platX + 120.f + safeGap;
-                for (int b = 0; b < 3; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, false);
-                x = landX + 90.f;
-            } else if (x + 390.f <= targetEndX) {
-                emitCustomGroundColumn(bs, x, baseY, groupID, false);
-                emitCustomGroundColumn(bs, x + 30.f, baseY, groupID, true);
-                float dashX = x + 75.f;
-                bs.addRaw(fmt::format("1,1704,2,{},3,{},57,{};", dashX, baseY + 45.f, groupID), 1);
-                for (int p = 0; p < 5; ++p) {
-                    float px = dashX + 30.f + p * 30.f;
-                    bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", px, baseY - 30.f, groupID), 1);
-                    bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", px, baseY, groupID), 1);
-                }
-                float landX = dashX + 180.f;
-                for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, landX + b * 30.f, baseY, groupID, b == 1);
-                bs.addRaw(fmt::format("1,1859,2,{},3,{},57,{};", landX + 15.f, baseY + 45.f, groupID), 1);
-                x = landX + 120.f;
+                bs.addRaw(fmt::format("1,35,2,{},3,{},57,{};", x, baseY + 20.f, groupID), 1);
+                float midX = x + 60.f;
+                emitCustomGroundColumn(bs, midX, baseY + 60.f, groupID, true);
+                bs.addRaw(fmt::format("1,140,2,{},3,{},57,{};", midX, baseY + 80.f, groupID), 1);
+                emitPlatformDeck(bs, midX + 60.f, nextX, baseY + 90.f, groupID);
+                emitPlatformDeck(bs, nextX, std::min(targetEndX, nextX + 60.f), baseY, groupID);
+            } else if (pat == 1 && nextX - x >= 150.f) {
+                // Auto Blue Gravity Pad ceiling flip & return on next beat
+                emitCustomGroundColumn(bs, x, baseY, groupID, true);
+                bs.addRaw(fmt::format("1,67,2,{},3,{},57,{};", x, baseY + 20.f, groupID), 1);
+                float ceilY = baseY + 150.f;
+                emitPlatformDeck(bs, x + 30.f, nextX, ceilY, groupID);
+                bs.addRaw(fmt::format("1,67,2,{},3,{},6,180,57,{};", nextX - 30.f, ceilY - 20.f, groupID), 1);
+                emitPlatformDeck(bs, nextX, std::min(targetEndX, nextX + 60.f), baseY, groupID);
             } else {
-                break;
+                // Auto Red Pad high launch onto sky deck
+                emitCustomGroundColumn(bs, x, baseY, groupID, true);
+                bs.addRaw(fmt::format("1,1332,2,{},3,{},57,{};", x, baseY + 20.f, groupID), 1);
+                emitPlatformDeck(bs, x + 60.f, nextX, baseY + 120.f, groupID);
+                emitPlatformDeck(bs, nextX, std::min(targetEndX, nextX + 60.f), baseY, groupID);
             }
+
+            cursorTime += static_cast<double>(nextX - x) / uPerSec;
+            x = nextX;
+            ++step;
         }
-        while (x < targetEndX - 1.f && bs.canAdd(1)) {
-            emitCustomGroundColumn(bs, x, baseY, groupID, false);
-            x += 30.f;
+
+        if (x < targetEndX - 1.f) {
+            emitPlatformDeck(bs, x, targetEndX, baseY, groupID);
+            cursorTime += static_cast<double>(targetEndX - x) / uPerSec;
+            x = targetEndX;
         }
     }
 
-    void emitPlayerWave(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, bool isMini, std::mt19937& rng) {
-        float gap = isMini ? 180.f : 165.f;
+    void emitBeatSyncedCube(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        float targetEndX,
+        float baseY,
+        int groupID,
+        double uPerSec,
+        double beatPeriod,
+        DifficultyConfig const& diff,
+        std::mt19937& rng
+    ) {
+        if (g_state.difficulty == LevelDifficulty::Auto) {
+            emitBeatSyncedAuto(bs, x, cursorTime, targetEndX, baseY, groupID, uPerSec, beatPeriod, rng);
+            return;
+        }
 
-        // 3-block flat entry funnel so Wave never crashes into a slope right out of the portal
+        float currentY = baseY;
+        float minBeatDx = snap30(static_cast<float>(std::max(beatPeriod, static_cast<double>(diff.minClickIntervalSec)) * uPerSec));
+        minBeatDx = std::max(150.f, minBeatDx);
+
+        int maxPat = (g_state.allowOrbsPads && diff.useAdvancedOrbs) ? 4 : (g_state.allowOrbsPads ? 2 : 1);
+        std::uniform_int_distribution<int> patDist(0, maxPat);
+
+        // Max spikes that a cube can cleanly clear at current speed
+        int speedSafeSpikes = (uPerSec >= 460.0) ? std::min(diff.maxSpikes, 2) : diff.maxSpikes;
+        speedSafeSpikes = std::max(1, speedSafeSpikes);
+
+        while (x + minBeatDx + 90.f <= targetEndX && bs.canAdd(8)) {
+            float energy = getEnergyAtSongTime(cursorTime);
+            float beatDx = minBeatDx;
+            if (diff.useSubBeatsOnDrop && energy >= 0.82f && minBeatDx >= 240.f) {
+                beatDx = snap30(minBeatDx * 0.5f);
+            }
+
+            int pat = patDist(rng);
+            float nextX = std::min(targetEndX - 60.f, x + beatDx);
+            if (nextX - x < 150.f) break;
+
+            if (pat == 0) {
+                // Rhythm Spike Jump on the beat with clean landing runway
+                emitPlatformDeck(bs, x, nextX, currentY, groupID);
+                float spikeX = snap30(x + (nextX - x) * 0.45f);
+                int count = (energy >= 0.8f) ? speedSafeSpikes : std::max(1, speedSafeSpikes - 1);
+                if (spikeX + count * 30.f <= nextX - 30.f) {
+                    emitSpikeCluster(bs, spikeX, currentY, count, false, groupID);
+                }
+                cursorTime += static_cast<double>(nextX - x) / uPerSec;
+                x = nextX;
+            } else if (pat == 1) {
+                // Beat-synced Step-Up / Step-Down Platforming
+                float nextY = (currentY <= baseY + 30.f) ? (currentY + 60.f) : baseY;
+                float jumpX = snap30(x + 60.f);
+                emitPlatformDeck(bs, x, jumpX, currentY, groupID);
+                if (nextY > currentY && speedSafeSpikes >= 2 && jumpX - x >= 60.f) {
+                    // Decorative indicator pulse on the jump beat
+                    bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};",
+                        jumpX - 15.f, currentY + 45.f, g_state.glowChannel, groupID), 1);
+                }
+                float landX = jumpX + snap30(std::clamp(static_cast<float>(uPerSec * 0.24), 60.f, 120.f));
+                if (landX + 60.f > nextX) landX = nextX - 60.f;
+                emitPlatformDeck(bs, landX, nextX, nextY, groupID);
+                currentY = nextY;
+                cursorTime += static_cast<double>(nextX - x) / uPerSec;
+                x = nextX;
+            } else if (pat == 2) {
+                // Beat-synced Orb Jump over Spike Pit
+                emitPlatformDeck(bs, x, x + 60.f, currentY, groupID);
+                float orbX = snap30(x + 105.f);
+                int orbID = (energy >= 0.85f && diff.useAdvancedOrbs) ? 1333 : 141; // Red Orb on accents, Yellow Orb on normal beats
+                bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", orbID, orbX, currentY + 60.f, groupID), 1);
+
+                float landX = orbX + snap30(std::clamp(static_cast<float>(uPerSec * 0.25), 90.f, 150.f));
+                if (landX + 60.f > nextX) nextX = std::min(targetEndX, landX + 90.f);
+                float landY = (orbID == 1333) ? std::min(baseY + 120.f, currentY + 60.f) : currentY;
+                emitPlatformDeck(bs, landX, nextX, landY, groupID);
+                currentY = landY;
+                cursorTime += static_cast<double>(nextX - x) / uPerSec;
+                x = nextX;
+            } else if (pat == 3) {
+                // Pink Pad -> Blue Gravity Orb Ceiling Flip (Hard+ player combo!)
+                emitPlatformDeck(bs, x, x + 60.f, baseY, groupID);
+                bs.addRaw(fmt::format("1,140,2,{},3,{},57,{};", x + 30.f, baseY + 20.f, groupID), 1);
+                float blueX = x + snap30(std::clamp(static_cast<float>(uPerSec * 0.26), 90.f, 150.f));
+                bs.addRaw(fmt::format("1,84,2,{},3,{},57,{};", blueX, baseY + 90.f, groupID), 1);
+                float ceilY = baseY + 180.f;
+                float ceilEnd = std::min(targetEndX, blueX + 150.f);
+                emitPlatformDeck(bs, blueX + 30.f, ceilEnd, ceilY, groupID);
+                bs.addRaw(fmt::format("1,67,2,{},3,{},6,180,57,{};", ceilEnd - 30.f, ceilY - 20.f, groupID), 1);
+                float dropLandEnd = std::min(targetEndX, ceilEnd + 90.f);
+                emitPlatformDeck(bs, ceilEnd, dropLandEnd, baseY, groupID);
+                currentY = baseY;
+                cursorTime += static_cast<double>(dropLandEnd - x) / uPerSec;
+                x = dropLandEnd;
+            } else {
+                // Green Orb / Black Orb Slam onto Low Platform (Demon player combo!)
+                emitPlatformDeck(bs, x, x + 60.f, baseY + 60.f, groupID);
+                float orbX = x + 105.f;
+                bs.addRaw(fmt::format("1,1023,2,{},3,{},57,{};", orbX, baseY + 105.f, groupID), 1);
+                float landX = orbX + snap30(std::clamp(static_cast<float>(uPerSec * 0.25), 90.f, 150.f));
+                float landEnd = std::min(targetEndX, landX + 90.f);
+                emitPlatformDeck(bs, landX, landEnd, baseY, groupID);
+                currentY = baseY;
+                cursorTime += static_cast<double>(landEnd - x) / uPerSec;
+                x = landEnd;
+            }
+        }
+
+        if (x < targetEndX - 1.f) {
+            emitPlatformDeck(bs, x, targetEndX, baseY, groupID);
+            cursorTime += static_cast<double>(targetEndX - x) / uPerSec;
+            x = targetEndX;
+        }
+    }
+
+    void emitBeatSyncedWave(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        float targetEndX,
+        float baseY,
+        int groupID,
+        double uPerSec,
+        double beatPeriod,
+        bool isMini,
+        DifficultyConfig const& diff,
+        std::mt19937& rng
+    ) {
+        float gap = diff.waveGap;
+        if (isMini) gap += 15.f;
+        bool isAuto = (g_state.difficulty == LevelDifficulty::Auto);
+
+        // 3-block flat entry corridor so Wave never clips on portal exit
         for (int e = 0; e < 3 && x + 30.f <= targetEndX && bs.canAdd(2); ++e) {
             emitCustomGroundColumn(bs, x, baseY, groupID, false);
             bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, baseY + gap + 30.f, groupID), 1);
+            if (isAuto) {
+                bs.addRaw(fmt::format("1,1756,2,{},3,{},57,{};", x, baseY + 30.f, groupID), 1);
+            }
+            cursorTime += 30.0 / uPerSec;
             x += 30.f;
         }
 
@@ -1158,173 +1379,300 @@ namespace EditorSuiteEngine {
         std::uniform_int_distribution<int> dirDist(0, 1);
         int leg = 0;
 
-        while (x + 90.f <= targetEndX && bs.canAdd(6)) {
+        int blocksPerBeat = std::clamp(static_cast<int>(std::round((beatPeriod * uPerSec) / 30.0)), 2, 5);
+
+        while (x + blocksPerBeat * 30.f <= targetEndX && bs.canAdd(6)) {
+            float energy = getEnergyAtSongTime(cursorTime);
             int dir = (leg % 2 == 0) ? 1 : -1;
-            if (leg >= 2) dir = (dirDist(rng) == 0) ? 1 : -1;
+            if (leg >= 2 && energy < 0.75f) dir = (dirDist(rng) == 0) ? 1 : -1;
             if (currentY >= baseY + 120.f) dir = -1;
             if (currentY <= baseY + 30.f)  dir = 1;
 
-            for (int s = 0; s < 3; ++s) {
-                float slopeFloorY = (dir > 0) ? currentY : (currentY - 30.f);
-                float slopeCeilY  = slopeFloorY + gap;
+            for (int s = 0; s < blocksPerBeat && x + 30.f <= targetEndX; ++s) {
+                if (dir < 0) currentY -= 30.f;
+
                 int floorRot = (dir > 0) ? 0 : 90;
                 int ceilRot  = (dir > 0) ? 270 : 180;
+                float floorY = currentY;
+                float ceilY  = currentY + gap;
 
-                bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, slopeFloorY, floorRot, groupID), 1);
-                bs.addRaw(fmt::format("1,1755,2,{},3,{},57,{};", x, slopeFloorY, groupID), 1);
+                bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, floorY, floorRot, groupID), 1);
+                if (isAuto) {
+                    // D-block lets the wave slide automatically along the slopes without dying!
+                    bs.addRaw(fmt::format("1,1756,2,{},3,{},57,{};", x, floorY, groupID), 1);
+                    bs.addRaw(fmt::format("1,1756,2,{},3,{},57,{};", x, ceilY, groupID), 1);
+                } else {
+                    bs.addRaw(fmt::format("1,1755,2,{},3,{},57,{};", x, floorY, groupID), 1);
+                }
                 if (!bs.compactMode) {
-                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, slopeFloorY - 30.f, g_state.baseChannel, groupID), 1);
+                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, floorY - 30.f, g_state.baseChannel, groupID), 1);
                 }
 
-                bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, slopeCeilY, ceilRot, groupID), 1);
-                bs.addRaw(fmt::format("1,1755,2,{},3,{},57,{};", x, slopeCeilY, groupID), 1);
+                bs.addRaw(fmt::format("1,321,2,{},3,{},6,{},57,{};", x, ceilY, ceilRot, groupID), 1);
                 if (!bs.compactMode) {
-                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, slopeCeilY + 30.f, g_state.baseChannel, groupID), 1);
+                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x, ceilY + 30.f, g_state.baseChannel, groupID), 1);
                 }
 
+                if (dir > 0) currentY += 30.f;
+                cursorTime += 30.0 / uPerSec;
                 x += 30.f;
-                currentY += dir * 30.f;
             }
             ++leg;
         }
+
         while (x < targetEndX - 1.f && bs.canAdd(2)) {
             emitCustomGroundColumn(bs, x, baseY, groupID, false);
             bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, baseY + gap + 30.f, groupID), 1);
+            cursorTime += 30.0 / uPerSec;
             x += 30.f;
         }
     }
 
-    void emitPlayerFlightCorridor(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, int modeID, std::mt19937& rng) {
+    void emitBeatSyncedFlight(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        float targetEndX,
+        float baseY,
+        int groupID,
+        int modeID,
+        double uPerSec,
+        double beatPeriod,
+        DifficultyConfig const& diff,
+        std::mt19937& rng
+    ) {
+        if (g_state.difficulty == LevelDifficulty::Auto) {
+            emitBeatSyncedAuto(bs, x, cursorTime, targetEndX, baseY, groupID, uPerSec, beatPeriod, rng);
+            return;
+        }
+
+        float gap = diff.flightGap;
         float floorY = baseY;
-        float ceilY = baseY + 240.f;
+        float ceilY = baseY + gap;
         std::uniform_int_distribution<int> shiftDist(-1, 1);
+
+        // Give Ship/UFO/Swing generous horizontal spacing per beat hurdle so flying feels smooth & player-like
+        float beatStep = snap30(std::max(210.f, static_cast<float>(beatPeriod * uPerSec)));
         int idx = 0;
 
-        while (x + 210.f <= targetEndX && bs.canAdd(8)) {
-            int delta = (idx == 0) ? 0 : shiftDist(rng);
+        while (x + beatStep <= targetEndX && bs.canAdd(8)) {
+            float energy = getEnergyAtSongTime(cursorTime);
+            int delta = (idx == 0) ? 0 : ((energy >= 0.78f) ? ((idx % 2 == 0) ? 1 : -1) : shiftDist(rng));
             float nextFloor = std::clamp(floorY + delta * 30.f, baseY, baseY + 60.f);
-            float nextCeil  = nextFloor + 240.f;
+            float nextCeil  = nextFloor + gap;
 
-            if (nextFloor > floorY) {
+            if (nextFloor > floorY && x + 30.f <= targetEndX) {
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,0,57,{};", x, nextFloor, groupID), 1);
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,270,57,{};", x, nextCeil, groupID), 1);
+                cursorTime += 30.0 / uPerSec;
                 x += 30.f;
-            } else if (nextFloor < floorY) {
+            } else if (nextFloor < floorY && x + 30.f <= targetEndX) {
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,90,57,{};", x, floorY, groupID), 1);
                 bs.addRaw(fmt::format("1,321,2,{},3,{},6,180,57,{};", x, ceilY, groupID), 1);
+                cursorTime += 30.0 / uPerSec;
                 x += 30.f;
             }
             floorY = nextFloor;
             ceilY = nextCeil;
 
-            for (int dx = 0; dx < 180; dx += 30) {
-                emitCustomGroundColumn(bs, x + dx, floorY, groupID, dx == 90);
-                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + dx, ceilY, groupID), 1);
+            float segEnd = std::min(targetEndX, x + beatStep - 30.f);
+            if (segEnd <= x) segEnd = std::min(targetEndX, x + 150.f);
+
+            for (float dx = x; dx < segEnd - 1.f; dx += 30.f) {
+                emitCustomGroundColumn(bs, dx, floorY, groupID, static_cast<int>(dx / 30) % 3 == 0);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", dx, ceilY, groupID), 1);
                 if (!bs.compactMode) {
-                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", x + dx, ceilY + 30.f, g_state.baseChannel, groupID), 1);
+                    bs.addRaw(fmt::format("1,211,2,{},3,{},21,{},24,5,25,1,57,{};", dx, ceilY + 30.f, g_state.baseChannel, groupID), 1);
                 }
             }
 
+            float hazardX = snap30((x + segEnd) * 0.5f);
             float midY = snap30((floorY + ceilY) * 0.5f);
+
             if (modeID == 1933) {
-                bs.addRaw(fmt::format("1,84,2,{},3,{},57,{};", x + 90.f, midY, groupID), 1);
+                // Swing: central floating hazard on beat so player flips smoothly above/below
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", hazardX, midY, groupID), 1);
+                bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};", hazardX, midY, g_state.glowChannel, groupID), 1);
             } else if (idx % 3 == 1 && g_state.allowOrbsPads) {
-                bs.addRaw(fmt::format("1,141,2,{},3,{},57,{};", x + 90.f, midY, groupID), 1);
-                bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", x + 90.f, floorY + 30.f, groupID), 1);
+                // Beat-synced Orb Ring in flight
+                int orbID = (modeID == 111) ? 1022 : 141;
+                bs.addRaw(fmt::format("1,{},2,{},3,{},57,{};", orbID, hazardX, midY, groupID), 1);
+                bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", hazardX, floorY + 30.f, groupID), 1);
             } else if (idx % 2 == 0) {
-                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + 90.f, floorY + 30.f, groupID), 1);
-                bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", x + 90.f, floorY + 60.f, groupID), 1);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", hazardX, floorY + 30.f, groupID), 1);
+                if (diff.maxSpikes >= 2) {
+                    bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", hazardX, floorY + 60.f, groupID), 1);
+                }
             } else {
-                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + 90.f, ceilY - 30.f, groupID), 1);
-                bs.addRaw(fmt::format("1,8,2,{},3,{},6,180,57,{};", x + 90.f, ceilY - 60.f, groupID), 1);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", hazardX, ceilY - 30.f, groupID), 1);
+                if (diff.maxSpikes >= 2) {
+                    bs.addRaw(fmt::format("1,8,2,{},3,{},6,180,57,{};", hazardX, ceilY - 60.f, groupID), 1);
+                }
             }
-            x += 180.f;
+
+            cursorTime += static_cast<double>(segEnd - x) / uPerSec;
+            x = segEnd;
             ++idx;
         }
-        while (x < targetEndX - 1.f && bs.canAdd(2)) {
-            emitCustomGroundColumn(bs, x, baseY, groupID, false);
-            bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, ceilY, groupID), 1);
-            x += 30.f;
+
+        if (x < targetEndX - 1.f) {
+            for (float dx = x; dx < targetEndX - 1.f; dx += 30.f) {
+                emitCustomGroundColumn(bs, dx, baseY, groupID, false);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", dx, ceilY, groupID), 1);
+            }
+            cursorTime += static_cast<double>(targetEndX - x) / uPerSec;
+            x = targetEndX;
         }
     }
 
-    void emitPlayerBallSpider(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec) {
+    void emitBeatSyncedBallSpider(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        float targetEndX,
+        float baseY,
+        int groupID,
+        int modeID,
+        double uPerSec,
+        double beatPeriod,
+        DifficultyConfig const& diff,
+        std::mt19937& rng
+    ) {
+        if (g_state.difficulty == LevelDifficulty::Auto) {
+            emitBeatSyncedAuto(bs, x, cursorTime, targetEndX, baseY, groupID, uPerSec, beatPeriod, rng);
+            return;
+        }
+
         float ceilY = baseY + 150.f;
-        float step = snap30(std::clamp(uPerSec * 0.48f, 150.f, 240.f));
-        int idx = 0;
+        float minStep = (modeID == 1331)
+            ? snap30(std::max(150.f, static_cast<float>(beatPeriod * uPerSec)))  // Spider teleports instantly on beats
+            : snap30(std::max(180.f, static_cast<float>(beatPeriod * uPerSec))); // Ball needs crossing time
 
-        while (x + step <= targetEndX && bs.canAdd(6)) {
-            int blocks = static_cast<int>(step / 30.f);
-            for (int b = 0; b < blocks; ++b) {
-                emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, b == 1);
-                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + b * 30.f, ceilY, groupID), 1);
+        int idx = 0;
+        while (x + minStep <= targetEndX && bs.canAdd(6)) {
+            float segEnd = std::min(targetEndX, x + minStep);
+            for (float dx = x; dx < segEnd - 1.f; dx += 30.f) {
+                emitCustomGroundColumn(bs, dx, baseY, groupID, static_cast<int>(dx / 30) % 2 == 0);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", dx, ceilY, groupID), 1);
                 if (!bs.compactMode) {
-                    bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,5,25,3,57,{};", x + b * 30.f, ceilY, g_state.detailChannel, groupID), 1);
+                    bs.addRaw(fmt::format("1,504,2,{},3,{},21,{},24,5,25,3,57,{};", dx, ceilY, g_state.detailChannel, groupID), 1);
                 }
             }
-            if (idx > 0) {
-                if (idx % 2 == 1) {
-                    bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", x + 60.f, baseY + 30.f, groupID), 1);
-                } else {
-                    bs.addRaw(fmt::format("1,8,2,{},3,{},6,180,57,{};", x + 60.f, ceilY - 30.f, groupID), 1);
-                }
+
+            float clickX = snap30(x + (segEnd - x) * 0.45f);
+            if (idx % 2 == 0) {
+                // Spike on floor -> click on beat flips to ceiling!
+                bs.addRaw(fmt::format("1,8,2,{},3,{},6,0,57,{};", clickX + 30.f, baseY + 30.f, groupID), 1);
+                bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};", clickX, baseY + 45.f, g_state.glowChannel, groupID), 1);
+            } else {
+                // Spike on ceiling -> click on beat flips back to floor!
+                bs.addRaw(fmt::format("1,8,2,{},3,{},6,180,57,{};", clickX + 30.f, ceilY - 30.f, groupID), 1);
+                bs.addRaw(fmt::format("1,1755,2,{},3,{},21,{},24,5,25,3,57,{};", clickX, ceilY - 45.f, g_state.glowChannel, groupID), 1);
             }
-            x += step;
+
+            cursorTime += static_cast<double>(segEnd - x) / uPerSec;
+            x = segEnd;
             ++idx;
         }
-        while (x < targetEndX - 1.f && bs.canAdd(2)) {
-            emitCustomGroundColumn(bs, x, baseY, groupID, false);
-            bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, ceilY, groupID), 1);
-            x += 30.f;
+
+        if (x < targetEndX - 1.f) {
+            for (float dx = x; dx < targetEndX - 1.f; dx += 30.f) {
+                emitCustomGroundColumn(bs, dx, baseY, groupID, false);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", dx, ceilY, groupID), 1);
+            }
+            cursorTime += static_cast<double>(targetEndX - x) / uPerSec;
+            x = targetEndX;
         }
     }
 
-    void emitPlayerRobot(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec) {
-        float gap = snap30(std::clamp(uPerSec * 0.25f, 60.f, 150.f));
+    void emitBeatSyncedRobot(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        float targetEndX,
+        float baseY,
+        int groupID,
+        double uPerSec,
+        double beatPeriod,
+        DifficultyConfig const& diff,
+        std::mt19937& rng
+    ) {
+        if (g_state.difficulty == LevelDifficulty::Auto) {
+            emitBeatSyncedAuto(bs, x, cursorTime, targetEndX, baseY, groupID, uPerSec, beatPeriod, rng);
+            return;
+        }
+
+        float beatStep = snap30(std::max(180.f, static_cast<float>(beatPeriod * uPerSec)));
+        float gap = snap30(std::clamp(static_cast<float>(uPerSec * 0.25), 60.f, 150.f));
         int idx = 0;
 
-        while (x + 150.f + gap <= targetEndX && bs.canAdd(6)) {
-            float platY = (idx % 2 == 0) ? (baseY + 60.f) : baseY;
-            bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + 30.f, baseY - 30.f, groupID), 1);
-            bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", x + 30.f, baseY, groupID), 1);
-            float landX = x + 30.f + gap;
-            for (int b = 0; b < 4; ++b) {
-                emitCustomGroundColumn(bs, landX + b * 30.f, platY, groupID, b == 1);
-            }
-            x = landX + 120.f;
+        while (x + beatStep <= targetEndX && bs.canAdd(6)) {
+            float energy = getEnergyAtSongTime(cursorTime);
+            float platY = (energy >= 0.78f || idx % 2 == 0) ? (baseY + 90.f) : (baseY + 30.f);
+            float jumpX = x + 60.f;
+            emitPlatformDeck(bs, x, jumpX, baseY, groupID);
+
+            float landX = jumpX + gap;
+            float segEnd = std::min(targetEndX, std::max(landX + 90.f, x + beatStep));
+            emitPlatformDeck(bs, landX, segEnd, platY, groupID);
+
+            cursorTime += static_cast<double>(segEnd - x) / uPerSec;
+            x = segEnd;
             ++idx;
         }
-        while (x < targetEndX - 1.f && bs.canAdd(1)) {
-            emitCustomGroundColumn(bs, x, baseY, groupID, false);
-            x += 30.f;
+
+        if (x < targetEndX - 1.f) {
+            emitPlatformDeck(bs, x, targetEndX, baseY, groupID);
+            cursorTime += static_cast<double>(targetEndX - x) / uPerSec;
+            x = targetEndX;
         }
     }
 
-    void emitPlayerDual(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec) {
+    void emitBeatSyncedDual(
+        BuildStream& bs,
+        float& x,
+        double& cursorTime,
+        float targetEndX,
+        float baseY,
+        int groupID,
+        double uPerSec,
+        double beatPeriod,
+        DifficultyConfig const& diff,
+        std::mt19937& rng
+    ) {
+        if (g_state.difficulty == LevelDifficulty::Auto) {
+            emitBeatSyncedAuto(bs, x, cursorTime, targetEndX, baseY, groupID, uPerSec, beatPeriod, rng);
+            return;
+        }
+
         float midFloorY = baseY + 120.f;
         float topCeilY  = baseY + 240.f;
-        float step = snap30(std::clamp(uPerSec * 0.52f, 150.f, 240.f));
+        float step = snap30(std::max(180.f, static_cast<float>(beatPeriod * uPerSec)));
         int idx = 0;
 
-        while (x + step + 120.f <= targetEndX && bs.canAdd(8)) {
-            int blocks = static_cast<int>(step / 30.f);
-            for (int b = 0; b < blocks; ++b) {
-                emitCustomGroundColumn(bs, x + b * 30.f, baseY, groupID, false);
-                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + b * 30.f, midFloorY, groupID), 1);
-                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x + b * 30.f, topCeilY, groupID), 1);
+        while (x + step + 90.f <= targetEndX && bs.canAdd(8)) {
+            float segEnd = std::min(targetEndX - 60.f, x + step);
+            for (float dx = x; dx < segEnd - 1.f; dx += 30.f) {
+                emitCustomGroundColumn(bs, dx, baseY, groupID, false);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", dx, midFloorY, groupID), 1);
+                bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", dx, topCeilY, groupID), 1);
             }
-            if (idx > 0) {
-                bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", x + 60.f, baseY + 30.f, groupID), 1);
-                bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", x + 60.f, midFloorY + 30.f, groupID), 1);
-            }
-            x += step;
+            float spX = snap30((x + segEnd) * 0.5f);
+            bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", spX, baseY + 30.f, groupID), 1);
+            bs.addRaw(fmt::format("1,8,2,{},3,{},57,{};", spX, midFloorY + 30.f, groupID), 1);
+
+            cursorTime += static_cast<double>(segEnd - x) / uPerSec;
+            x = segEnd;
             ++idx;
         }
+
+        // Cleanly exit Dual mode before next section
         bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 45.f, groupID), 1);
         bs.addRaw(fmt::format("1,287,2,{},3,{},57,{};", x, baseY + 135.f, groupID), 1);
-        while (x < targetEndX - 1.f && bs.canAdd(1)) {
-            emitCustomGroundColumn(bs, x, baseY, groupID, false);
-            x += 30.f;
+        if (x < targetEndX - 1.f) {
+            emitPlatformDeck(bs, x, targetEndX, baseY, groupID);
+            cursorTime += static_cast<double>(targetEndX - x) / uPerSec;
+            x = targetEndX;
         }
     }
 
@@ -1342,6 +1690,7 @@ namespace EditorSuiteEngine {
         bs.addRaw(fmt::format("1,899,2,{},3,{},7,{},8,{},9,{},10,0.15,23,{},35,0.65;",
             x0, y + 90.f, pal.bgR + 24, pal.bgG + 28, pal.bgB + 42, g_state.bgDecoChannel), 1);
 
+        // ALWAYS sync color pulses & camera beat zooms with the music
         for (size_t i = 0; i < beatXs.size(); ++i) {
             if (!bs.canAdd(2)) break;
             float bx = snap30(beatXs[i]);
@@ -1356,7 +1705,7 @@ namespace EditorSuiteEngine {
             bs.addRaw(fmt::format("1,1006,2,{},3,{},51,{},7,{},8,{},9,{},45,0.02,46,0.08,47,{};",
                 bx, y, mainGroup, pr, pg, pb, fadeOut), 1);
 
-            if (g_state.songSync && strongHit && (i % 4 == 0) && i > 0) {
+            if (strongHit && (i % 4 == 0) && i > 0) {
                 float zoomVal = (energy >= 0.85f) ? 1.10f : 1.0f;
                 bs.addRaw(fmt::format("1,1913,2,{},3,{},10,0.22,371,{};", bx, y + 30.f, zoomVal), 1);
             }
@@ -1404,14 +1753,14 @@ namespace EditorSuiteEngine {
         GenSummary summary;
         if (!ui || !ui->m_editorLayer) return summary;
 
-        if (g_songData.beatTimes.empty()) {
-            analyzeLevelSongAudio(ui->m_editorLayer, false);
-        }
+        // ALWAYS analyze & sync to the active music before generating
+        analyzeLevelSongAudio(ui->m_editorLayer, false, false);
 
         int mainGroup = findNextFreeGroupID(ui->m_editorLayer);
         int bgGroup   = findNextFreeGroupID(ui->m_editorLayer, mainGroup);
         int airGroup  = findNextFreeGroupID(ui->m_editorLayer, mainGroup, bgGroup);
 
+        const auto& diffCfg = getDifficultyConfig(g_state.difficulty);
         double targetTotalSec = getRequestedTotalSeconds();
 
         BuildStream bs;
@@ -1424,8 +1773,6 @@ namespace EditorSuiteEngine {
         std::random_device rd;
         std::mt19937 rng(rd());
 
-        // When StartPos is OFF, start cleanly at X = 150 (right after spawn runway X=0..150)
-        // so playing from 0% seamlessly hits the first portals and obstacles with zero void!
         float startX = g_state.placeStartPos ? getCameraCenterX(ui) : 150.f;
         float x = startX;
         float baseY = 105.f;
@@ -1435,13 +1782,13 @@ namespace EditorSuiteEngine {
             emitCustomGroundColumn(bs, startX - 30.f, baseY, mainGroup, false);
             bs.addRaw(fmt::format("1,31,2,{},3,{},57,{};", startX, baseY + 30.f, mainGroup), 1);
         } else {
-            // Smooth lead-in floor from X=60 to X=150 so the player is grounded right into the start gate
             for (float lx = 60.f; lx < startX; lx += 30.f) {
                 emitCustomGroundColumn(bs, lx, baseY, mainGroup, false);
             }
         }
 
-        double startTimeOffset = std::max(0.0, (startX - 150.0) / 311.58);
+        double cursorTime = std::max(0.0, (startX - 150.0) / 311.58);
+        double startSongTime = cursorTime;
         double beatPeriod = 60.0 / std::clamp(static_cast<double>(g_state.bpm), 40.0, 320.0);
         double phraseTargetSec = 8.0 * beatPeriod;
 
@@ -1449,50 +1796,58 @@ namespace EditorSuiteEngine {
         std::vector<float> beatXs;
         std::vector<float> beatEnergies;
 
-        double elapsedSec = 0.0;
         double currentUPerSec = 311.58;
         int p = 0;
 
-        while (elapsedSec + 0.12 < targetTotalSec && bs.canAdd(15)) {
+        while ((cursorTime - startSongTime) + 0.12 < targetTotalSec && bs.canAdd(15)) {
+            double elapsedSec = cursorTime - startSongTime;
             double remSec = targetTotalSec - elapsedSec;
-            double songTimeSec = startTimeOffset + elapsedSec;
-            bool isDropSection = (songTimeSec >= g_songData.dropTimeSec && songTimeSec <= g_songData.dropTimeSec + 16.0);
+            bool isDropSection = (cursorTime >= g_songData.dropTimeSec && cursorTime <= g_songData.dropTimeSec + 18.0);
 
             SpeedMode phraseSpeed = g_state.speedMode;
             if (g_state.speedMode == SpeedMode::SongAuto) {
-                if (isDropSection) phraseSpeed = SpeedMode::Speed3x;
-                else if (p % 4 == 0) phraseSpeed = SpeedMode::Speed1x;
-                else if (p % 4 == 1) phraseSpeed = SpeedMode::Speed2x;
-                else if (p % 4 == 2) phraseSpeed = SpeedMode::Speed3x;
-                else phraseSpeed = SpeedMode::Speed2x;
+                if (isDropSection) {
+                    phraseSpeed = diffCfg.defaultDropSpeed;
+                } else if (g_state.difficulty <= LevelDifficulty::Normal) {
+                    phraseSpeed = (p % 3 == 1) ? SpeedMode::Speed2x : SpeedMode::Speed1x;
+                } else if (g_state.difficulty <= LevelDifficulty::Harder) {
+                    phraseSpeed = (p % 2 == 1) ? SpeedMode::Speed2x : SpeedMode::Speed1x;
+                } else {
+                    phraseSpeed = (p % 3 == 0) ? SpeedMode::Speed2x : SpeedMode::Speed3x;
+                }
             }
 
             double nextUPerSec = getSpeedUnitsPerSec(phraseSpeed);
             int spdPortal = getSpeedPortalID(phraseSpeed);
 
             bool useMini = false;
-            if (g_state.allowMiniPortal) {
+            if (g_state.allowMiniPortal && g_state.difficulty != LevelDifficulty::Auto) {
                 if (g_state.sizeMode == SizeMode::Mini) useMini = true;
                 else if (g_state.sizeMode == SizeMode::SongMix) useMini = (p % 2 == 1);
             }
 
-            int modePortal = pool[p % pool.size()];
-            const char* signText = isDropSection ? "DROP!" : getModeShortSign(modePortal);
+            int modePortal = (g_state.difficulty == LevelDifficulty::Auto && p % 2 == 0)
+                ? 12
+                : pool[p % pool.size()];
+            const char* signText = (g_state.difficulty == LevelDifficulty::Auto)
+                ? "AUTO"
+                : (isDropSection ? "DROP!" : getModeShortSign(modePortal));
 
             double gateTime = (30.0 / currentUPerSec) + (120.0 / nextUPerSec);
             if (remSec <= gateTime + 0.25) {
                 float finalEndX = snap30(x + static_cast<float>(remSec * currentUPerSec));
-                while (x < finalEndX - 1.f && bs.canAdd(1)) {
-                    emitCustomGroundColumn(bs, x, baseY, mainGroup, false);
-                    elapsedSec += 30.0 / currentUPerSec;
-                    x += 30.f;
-                }
+                emitPlatformDeck(bs, x, finalEndX, baseY, mainGroup);
+                cursorTime += static_cast<double>(finalEndX - x) / currentUPerSec;
+                x = finalEndX;
                 break;
             }
 
-            emitCleanTransitionGate(bs, x, baseY, mainGroup, spdPortal, useMini, modePortal, signText);
-            elapsedSec += gateTime;
-            currentUPerSec = nextUPerSec;
+            emitCleanTransitionGate(
+                bs, x, cursorTime, currentUPerSec,
+                baseY, mainGroup, spdPortal, nextUPerSec, useMini, modePortal, signText
+            );
+
+            elapsedSec = cursorTime - startSongTime;
             remSec = targetTotalSec - elapsedSec;
 
             double thisPhraseSec = std::min(remSec, phraseTargetSec);
@@ -1502,31 +1857,38 @@ namespace EditorSuiteEngine {
 
             int beatsInPhrase = std::max(1, static_cast<int>(std::round(thisPhraseSec / beatPeriod)));
             for (int b = 0; b < beatsInPhrase; ++b) {
-                double bt = songTimeSec + b * beatPeriod;
+                double bt = cursorTime + b * beatPeriod;
                 beatXs.push_back(x + static_cast<float>(b * beatPeriod * currentUPerSec));
-                size_t idx = static_cast<size_t>(bt / beatPeriod);
-                float e = (idx < g_songData.beatEnergies.size()) ? g_songData.beatEnergies[idx] : (isDropSection ? 0.95f : 0.7f);
-                beatEnergies.push_back(e);
+                beatEnergies.push_back(getEnergyAtSongTime(bt));
             }
 
-            float bodyStartX = x;
-            float targetPhraseEndX = snap30(bodyStartX + static_cast<float>(thisPhraseSec * currentUPerSec));
-            if (targetPhraseEndX < bodyStartX + 30.f) targetPhraseEndX = bodyStartX + 30.f;
+            float targetPhraseEndX = snap30(x + static_cast<float>(thisPhraseSec * currentUPerSec));
+            if (targetPhraseEndX < x + 30.f) targetPhraseEndX = x + 30.f;
 
-            float uFloat = static_cast<float>(currentUPerSec);
             switch (modePortal) {
-                case 12:   emitPlayerCube(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat, rng); break;
-                case 13:   emitPlayerFlightCorridor(bs, x, targetPhraseEndX, baseY, mainGroup, 13, rng); break;
-                case 47:   emitPlayerBallSpider(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
-                case 111:  emitPlayerFlightCorridor(bs, x, targetPhraseEndX, baseY, mainGroup, 111, rng); break;
-                case 660:  emitPlayerWave(bs, x, targetPhraseEndX, baseY, mainGroup, useMini, rng); break;
-                case 749:  emitPlayerRobot(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
-                case 1331: emitPlayerBallSpider(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
-                case 1933: emitPlayerFlightCorridor(bs, x, targetPhraseEndX, baseY, mainGroup, 1933, rng); break;
-                case 286:  emitPlayerDual(bs, x, targetPhraseEndX, baseY, mainGroup, uFloat); break;
+                case 12:
+                    emitBeatSyncedCube(bs, x, cursorTime, targetPhraseEndX, baseY, mainGroup, currentUPerSec, beatPeriod, diffCfg, rng);
+                    break;
+                case 13:
+                case 111:
+                case 1933:
+                    emitBeatSyncedFlight(bs, x, cursorTime, targetPhraseEndX, baseY, mainGroup, modePortal, currentUPerSec, beatPeriod, diffCfg, rng);
+                    break;
+                case 47:
+                case 1331:
+                    emitBeatSyncedBallSpider(bs, x, cursorTime, targetPhraseEndX, baseY, mainGroup, modePortal, currentUPerSec, beatPeriod, diffCfg, rng);
+                    break;
+                case 660:
+                    emitBeatSyncedWave(bs, x, cursorTime, targetPhraseEndX, baseY, mainGroup, currentUPerSec, beatPeriod, useMini, diffCfg, rng);
+                    break;
+                case 749:
+                    emitBeatSyncedRobot(bs, x, cursorTime, targetPhraseEndX, baseY, mainGroup, currentUPerSec, beatPeriod, diffCfg, rng);
+                    break;
+                case 286:
+                    emitBeatSyncedDual(bs, x, cursorTime, targetPhraseEndX, baseY, mainGroup, currentUPerSec, beatPeriod, diffCfg, rng);
+                    break;
             }
 
-            elapsedSec += static_cast<double>(x - bodyStartX) / currentUPerSec;
             ++p;
         }
 
@@ -1541,7 +1903,7 @@ namespace EditorSuiteEngine {
         summary.mainGroup = mainGroup;
         summary.placedObjects = bs.count;
         summary.beatCount = static_cast<int>(beatXs.size());
-        summary.builtSeconds = elapsedSec;
+        summary.builtSeconds = cursorTime - startSongTime;
         return summary;
     }
 
@@ -1938,9 +2300,6 @@ namespace EditorSuiteEngine {
     }
 }
 
-// ============================================================================
-// IN-GAME .MP3 FILE BROWSER & DIRECT GD LEVEL IMPORTER POPUP
-// ============================================================================
 class Mp3BrowserPopup : public Popup {
 protected:
     std::vector<DiscoveredAudioFile> m_files;
@@ -2124,12 +2483,12 @@ protected:
     TextInput* m_minInput = nullptr;
     TextInput* m_secInput = nullptr;
     TextInput* m_mp3Input = nullptr;
-    TextInput* m_bpmInput = nullptr;
     TextInput* m_objBudgetInput = nullptr;
-    CCLabelBMFont* m_unlimLabel = nullptr;
+    CCLabelBMFont* m_diffLabel = nullptr;
     CCLabelBMFont* m_speedLabel = nullptr;
     CCLabelBMFont* m_sizeLabel = nullptr;
     CCLabelBMFont* m_startPosLabel = nullptr;
+    CCLabelBMFont* m_unlimLabel = nullptr;
 
     CCLabelBMFont* m_toggleLabels[12] = {};
 
@@ -2145,11 +2504,11 @@ protected:
         if (!Popup::init(468.f, 314.f)) return false;
         m_editorUI = editorUI;
         EditorSuiteEngine::ensureDefaultCanvas();
-        if (m_editorUI && m_editorUI->m_editorLayer && g_songData.beatTimes.empty()) {
+        if (m_editorUI && m_editorUI->m_editorLayer) {
             EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, false);
         }
 
-        this->setTitle("Editor Suite v5.2 — MP3 Importer & Player-Level Builder");
+        this->setTitle("Editor Suite v5.3 — 11 Difficulties & Beat-Synced Gameplay");
 
         auto winSize = m_mainLayer->getContentSize();
         float cx = winSize.width / 2.f;
@@ -2169,7 +2528,7 @@ protected:
         }
 
         m_statusBanner = CCLabelBMFont::create("", "goldFont.fnt");
-        m_statusBanner->setScale(0.43f);
+        m_statusBanner->setScale(0.41f);
         m_statusBanner->setPosition({ cx, winSize.height - 66.f });
         m_mainLayer->addChild(m_statusBanner);
 
@@ -2226,10 +2585,6 @@ protected:
                 g_state.customMp3Path = typed;
             }
         }
-        if (m_bpmInput) {
-            float b = geode::utils::numFromString<float>(m_bpmInput->getString()).unwrapOr(g_state.bpm);
-            if (b >= 40.f && b <= 320.f) g_state.bpm = b;
-        }
         if (m_objBudgetInput) {
             int obj = geode::utils::numFromString<int>(m_objBudgetInput->getString()).unwrapOr(g_state.maxObjects);
             if (obj >= 1000) g_state.maxObjects = std::clamp(obj, 1000, 999999);
@@ -2245,6 +2600,7 @@ protected:
         menu->setPosition({ cx, cy });
         page->addChild(menu);
 
+        // Row 1: Exact Length (min:sec) + Full Song Len + Sync Music
         auto lenLbl = CCLabelBMFont::create("Len:", "goldFont.fnt");
         lenLbl->setScale(0.5f);
         lenLbl->setPosition({ cx - 202.f, cy + 58.f });
@@ -2273,19 +2629,20 @@ protected:
         menu->addChild(fullSongBtn);
 
         auto analyzeBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Analyze Song", "goldFont.fnt", "GJ_button_02.png", 0.48f),
+            ButtonSprite::create("Sync Music", "goldFont.fnt", "GJ_button_02.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onAnalyzeSongNow)
         );
         analyzeBtn->setPosition({ 116.f, 58.f });
         menu->addChild(analyzeBtn);
 
+        // Row 2: MP3 Browser & Importer
         auto mp3Lbl = CCLabelBMFont::create("MP3:", "goldFont.fnt");
         mp3Lbl->setScale(0.5f);
-        mp3Lbl->setPosition({ cx - 202.f, cy + 20.f });
+        mp3Lbl->setPosition({ cx - 202.f, cy + 22.f });
         page->addChild(mp3Lbl);
 
         m_mp3Input = TextInput::create(172.f, "Pick or type .mp3");
-        m_mp3Input->setPosition({ cx - 96.f, cy + 20.f });
+        m_mp3Input->setPosition({ cx - 96.f, cy + 22.f });
         if (!g_state.customMp3Path.empty()) {
             m_mp3Input->setString(std::filesystem::path(g_state.customMp3Path).filename().string());
         }
@@ -2295,103 +2652,103 @@ protected:
             ButtonSprite::create("Browse MP3s", "goldFont.fnt", "GJ_button_01.png", 0.45f),
             this, menu_selector(EditorSuitePopup::onBrowseMp3Files)
         );
-        browseMp3Btn->setPosition({ 48.f, 20.f });
+        browseMp3Btn->setPosition({ 48.f, 22.f });
         menu->addChild(browseMp3Btn);
 
         auto importMp3Btn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Import MP3", "goldFont.fnt", "GJ_button_04.png", 0.45f),
             this, menu_selector(EditorSuitePopup::onLoadCustomMp3)
         );
-        importMp3Btn->setPosition({ 156.f, 20.f });
+        importMp3Btn->setPosition({ 156.f, 22.f });
         menu->addChild(importMp3Btn);
 
-        auto bpmLbl = CCLabelBMFont::create("BPM:", "goldFont.fnt");
-        bpmLbl->setScale(0.5f);
-        bpmLbl->setPosition({ cx - 198.f, cy - 18.f });
-        page->addChild(bpmLbl);
-
-        m_bpmInput = TextInput::create(52.f, "130");
-        m_bpmInput->setPosition({ cx - 150.f, cy - 18.f });
-        m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
-        page->addChild(m_bpmInput);
-
-        auto objLbl = CCLabelBMFont::create("Max Obj:", "goldFont.fnt");
-        objLbl->setScale(0.48f);
-        objLbl->setPosition({ cx - 76.f, cy - 18.f });
-        page->addChild(objLbl);
-
-        m_objBudgetInput = TextInput::create(68.f, "25000");
-        m_objBudgetInput->setPosition({ cx - 12.f, cy - 18.f });
-        m_objBudgetInput->setString(fmt::format("{}", g_state.maxObjects));
-        page->addChild(m_objBudgetInput);
-
-        auto unlimBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Unlimited", "goldFont.fnt", "GJ_button_05.png", 0.46f),
-            this, menu_selector(EditorSuitePopup::onToggleUnlimitedObjects)
+        // Row 3: 11 Difficulties (Auto -> Extreme Demon) + Speed
+        auto diffBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Diff >", "goldFont.fnt", "GJ_button_05.png", 0.48f),
+            this, menu_selector(EditorSuitePopup::onCycleDifficulty)
         );
-        unlimBtn->setPosition({ 78.f, -18.f });
-        menu->addChild(unlimBtn);
+        diffBtn->setPosition({ -172.f, -14.f });
+        menu->addChild(diffBtn);
 
-        m_unlimLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        m_unlimLabel->setScale(0.34f);
-        m_unlimLabel->setPosition({ cx + 156.f, cy - 18.f });
-        page->addChild(m_unlimLabel);
+        m_diffLabel = CCLabelBMFont::create("", "bigFont.fnt");
+        m_diffLabel->setScale(0.35f);
+        m_diffLabel->setPosition({ cx - 74.f, cy - 14.f });
+        page->addChild(m_diffLabel);
 
         auto spdBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Speed >", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onCycleSpeed)
         );
-        spdBtn->setPosition({ -165.f, -54.f });
+        spdBtn->setPosition({ 48.f, -14.f });
         menu->addChild(spdBtn);
 
         m_speedLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        m_speedLabel->setScale(0.32f);
-        m_speedLabel->setPosition({ cx - 84.f, cy - 54.f });
+        m_speedLabel->setScale(0.33f);
+        m_speedLabel->setPosition({ cx + 148.f, cy - 14.f });
         page->addChild(m_speedLabel);
 
+        // Row 4: Size + StartPos + Max Obj + Unlimited
         auto sizeBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("Size >", "goldFont.fnt", "GJ_button_04.png", 0.48f),
+            ButtonSprite::create("Size >", "goldFont.fnt", "GJ_button_04.png", 0.46f),
             this, menu_selector(EditorSuitePopup::onCycleSize)
         );
-        sizeBtn->setPosition({ 6.f, -54.f });
+        sizeBtn->setPosition({ -176.f, -50.f });
         menu->addChild(sizeBtn);
 
         m_sizeLabel = CCLabelBMFont::create("", "bigFont.fnt");
-        m_sizeLabel->setScale(0.32f);
-        m_sizeLabel->setPosition({ cx + 88.f, cy - 54.f });
+        m_sizeLabel->setScale(0.30f);
+        m_sizeLabel->setPosition({ cx - 102.f, cy - 50.f });
         page->addChild(m_sizeLabel);
 
         auto spBtn = CCMenuItemSpriteExtra::create(
-            ButtonSprite::create("StartPos", "goldFont.fnt", "GJ_button_05.png", 0.45f),
+            ButtonSprite::create("StartPos", "goldFont.fnt", "GJ_button_05.png", 0.44f),
             this, menu_selector(EditorSuitePopup::onToggleStartPos)
         );
-        spBtn->setPosition({ 162.f, -54.f });
+        spBtn->setPosition({ -24.f, -50.f });
         menu->addChild(spBtn);
 
         m_startPosLabel = CCLabelBMFont::create("", "bigFont.fnt");
         m_startPosLabel->setScale(0.31f);
-        m_startPosLabel->setPosition({ cx + 210.f, cy - 54.f });
+        m_startPosLabel->setPosition({ cx + 24.f, cy - 50.f });
         page->addChild(m_startPosLabel);
 
+        m_objBudgetInput = TextInput::create(56.f, "30000");
+        m_objBudgetInput->setPosition({ cx + 76.f, cy - 50.f });
+        m_objBudgetInput->setString(fmt::format("{}", g_state.maxObjects));
+        page->addChild(m_objBudgetInput);
+
+        auto unlimBtn = CCMenuItemSpriteExtra::create(
+            ButtonSprite::create("Unlim", "goldFont.fnt", "GJ_button_05.png", 0.44f),
+            this, menu_selector(EditorSuitePopup::onToggleUnlimitedObjects)
+        );
+        unlimBtn->setPosition({ 142.f, -50.f });
+        menu->addChild(unlimBtn);
+
+        m_unlimLabel = CCLabelBMFont::create("", "bigFont.fnt");
+        m_unlimLabel->setScale(0.31f);
+        m_unlimLabel->setPosition({ cx + 195.f, cy - 50.f });
+        page->addChild(m_unlimLabel);
+
+        // Row 5: Primary Actions
         auto genBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Generate Player-Level Run", "goldFont.fnt", "GJ_button_01.png", 0.56f),
             this, menu_selector(EditorSuitePopup::onGeneratePlayerLevel)
         );
-        genBtn->setPosition({ -85.f, -92.f });
+        genBtn->setPosition({ -85.f, -88.f });
         menu->addChild(genBtn);
 
         auto dropSpBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("+ StartPos", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onDropStartPos)
         );
-        dropSpBtn->setPosition({ 68.f, -92.f });
+        dropSpBtn->setPosition({ 68.f, -88.f });
         menu->addChild(dropSpBtn);
 
         auto auditBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Audit", "goldFont.fnt", "GJ_button_02.png", 0.5f),
             this, menu_selector(EditorSuitePopup::onAuditTransitions)
         );
-        auditBtn->setPosition({ 162.f, -92.f });
+        auditBtn->setPosition({ 162.f, -88.f });
         menu->addChild(auditBtn);
     }
 
@@ -2596,24 +2953,25 @@ protected:
     }
 
     void refreshAllLabels() {
-        int nextG = (m_editorUI && m_editorUI->m_editorLayer)
-            ? EditorSuiteEngine::findNextFreeGroupID(m_editorUI->m_editorLayer)
-            : 1;
+        const auto& diffCfg = EditorSuiteEngine::getDifficultyConfig(g_state.difficulty);
 
         m_statusBanner->setString(
-            fmt::format("{} ({}) | Drop @{:.1f}s | Group #{}",
+            fmt::format("SYNCED: {} ({}) | {:.0f} BPM | Drop @{:.1f}s",
                 g_songData.songTitle,
                 EditorSuiteEngine::formatMinutesSeconds(g_songData.durationSec),
-                g_songData.dropTimeSec,
-                nextG
+                g_songData.detectedBPM,
+                g_songData.dropTimeSec
             ).c_str()
         );
 
-        m_unlimLabel->setString(g_state.unlimitedObjects ? "ON (No Cap)" : "OFF");
-        m_unlimLabel->setColor(g_state.unlimitedObjects ? ccColor3B{ 100, 255, 130 } : ccColor3B{ 220, 220, 230 });
+        m_diffLabel->setString(diffCfg.name);
+        m_diffLabel->setColor(diffCfg.color);
+
         m_speedLabel->setString(EditorSuiteEngine::getSpeedName(g_state.speedMode));
         m_sizeLabel->setString(EditorSuiteEngine::getSizeName(g_state.sizeMode));
         m_startPosLabel->setString(g_state.placeStartPos ? "ON" : "OFF");
+        m_unlimLabel->setString(g_state.unlimitedObjects ? "ON" : "OFF");
+        m_unlimLabel->setColor(g_state.unlimitedObjects ? ccColor3B{ 100, 255, 130 } : ccColor3B{ 220, 220, 230 });
 
         bool states[12] = {
             g_state.allowCube, g_state.allowShip, g_state.allowBall,
@@ -2647,7 +3005,6 @@ protected:
 
         if (m_editorUI && m_editorUI->m_editorLayer) {
             EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, true);
-            if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
 
             int total = std::clamp(static_cast<int>(std::round(g_songData.durationSec)), 4, 1800);
             g_state.lengthMin = total / 60;
@@ -2669,7 +3026,6 @@ protected:
         syncInputsToState();
         if (m_editorUI && m_editorUI->m_editorLayer) {
             EditorSuiteEngine::analyzeLevelSongAudio(m_editorUI->m_editorLayer, true, false);
-            if (m_bpmInput) m_bpmInput->setString(fmt::format("{:.0f}", g_state.bpm));
             refreshAllLabels();
         }
     }
@@ -2706,6 +3062,13 @@ protected:
         if (m_minInput) m_minInput->setString(fmt::format("{}", g_state.lengthMin));
         if (m_secInput) m_secInput->setString(fmt::format("{:02d}", g_state.lengthSec));
         Notification::create(fmt::format("Set Exact Length to {}:{:02d}", g_state.lengthMin, g_state.lengthSec), NotificationIcon::Info)->show();
+        refreshAllLabels();
+    }
+
+    void onCycleDifficulty(CCObject*) {
+        g_state.difficulty = static_cast<LevelDifficulty>(
+            (static_cast<int>(g_state.difficulty) + 1) % static_cast<int>(kDifficulties.size())
+        );
         refreshAllLabels();
     }
 
@@ -2764,12 +3127,13 @@ protected:
         syncInputsToState();
         auto res = EditorSuiteEngine::generateFullPlayerLevel(m_editorUI);
         if (res.mainGroup > 0) {
+            const auto& diffCfg = EditorSuiteEngine::getDifficultyConfig(g_state.difficulty);
             Notification::create(
-                fmt::format("Built Exact {} Run ({} objs, {} beats, Group #{})",
+                fmt::format("Built {} {} Run ({} objs, {} beats synced)",
+                    diffCfg.name,
                     EditorSuiteEngine::formatMinutesSeconds(res.builtSeconds),
                     res.placedObjects,
-                    res.beatCount,
-                    res.mainGroup),
+                    res.beatCount),
                 NotificationIcon::Success
             )->show();
         }
