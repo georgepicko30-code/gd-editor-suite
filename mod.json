@@ -8,9 +8,9 @@
 	},
 	"id": "dev.custom.editor-suite",
 	"name": "Editor Suite",
-	"version": "v1.1.0",
+	"version": "v2.0.0",
 	"developer": "CustomDev",
-	"description": "Wave/Ship/Dual gameplay generator, themed auto-deco, automatic free Group ID detection, and editor keybinds for GD 2.2091.",
+	"description": "Physics-verified gameplay generator (9 modes + Flow Mix), Live AI Auto-Verifier, 4-layer 2.2 deco, and auto-wired Group IDs & Color Triggers for GD 2.2091.",
 	"dependencies": {
 		"geode.node-ids": ">=1.20.0"
 	},
@@ -25,21 +25,28 @@
 		"quick-gameplay-bind": {
 			"type": "keybind",
 			"name": "Quick Generate Gameplay",
-			"description": "Generates gameplay at the camera center using the active mode and difficulty.",
+			"description": "Generates physics-verified gameplay at the camera center.",
 			"default": ["Alt+G"],
+			"category": "editor"
+		},
+		"watch-verify-bind": {
+			"type": "keybind",
+			"name": "Watch AI Verify Level",
+			"description": "Launches Editor Playtest with the live AI Verifier playing your level.",
+			"default": ["Alt+V"],
 			"category": "editor"
 		},
 		"quick-deco-bind": {
 			"type": "keybind",
-			"name": "Quick Auto-Deco Selection",
-			"description": "Applies the active Deco Theme and Color Channels to selected objects.",
+			"name": "Quick 4-Layer Auto-Deco",
+			"description": "Applies 4-layer deco and configured Color/Pulse/Rotate triggers to selected blocks.",
 			"default": ["Alt+D"],
 			"category": "editor"
 		},
 		"quick-group-bind": {
 			"type": "keybind",
-			"name": "Assign Next Free Group ID",
-			"description": "Scans the level for the lowest unused Group ID and assigns it to selected objects.",
+			"name": "Wire Selection to Free Group & Triggers",
+			"description": "Assigns the next free Group ID to selected objects and spawns configured triggers.",
 			"default": ["Alt+F"],
 			"category": "editor"
 		},
