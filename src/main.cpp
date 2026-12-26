@@ -9,7 +9,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -134,6 +133,11 @@ static SuiteState g_state;
 static SongAnalysisData g_songData;
 
 namespace EditorSuiteEngine {
+
+    template <typename P>
+    std::filesystem::path toStdPath(P const& p) {
+        return std::filesystem::path(std::string(p.string()));
+    }
 
     void ensureDefaultCanvas() {
         if (g_state.canvasInitialized) return;
@@ -325,18 +329,21 @@ namespace EditorSuiteEngine {
             addUnique(wDir);
             addUnique(wDir / "songs");
         }
-        addUnique(geode::dirs::getSaveDir());
-        addUnique(geode::dirs::getSaveDir() / "songs");
-        addUnique(geode::dirs::getGameDir());
-        addUnique(geode::dirs::getGameDir() / "Resources");
-        addUnique(geode::dirs::getGameDir() / "songs");
+
+        std::filesystem::path saveStd = toStdPath(geode::dirs::getSaveDir());
+        std::filesystem::path gameStd = toStdPath(geode::dirs::getGameDir());
+        addUnique(saveStd);
+        addUnique(saveStd / "songs");
+        addUnique(gameStd);
+        addUnique(gameStd / "Resources");
+        addUnique(gameStd / "songs");
 
 #ifdef _WIN32
-        if (const char* userProf = std::getenv("USERPROFILE")) {
-            std::filesystem::path home(userProf);
-            addUnique(home / "Downloads");
-            addUnique(home / "Music");
-            addUnique(home / "Desktop");
+        auto userHome = saveStd.parent_path().parent_path().parent_path();
+        if (!userHome.empty()) {
+            addUnique(userHome / "Downloads");
+            addUnique(userHome / "Music");
+            addUnique(userHome / "Desktop");
         }
 #else
         addUnique("/sdcard/Download");
@@ -404,7 +411,6 @@ namespace EditorSuiteEngine {
         return true;
     }
 
-    // Parse MPEG Audio (MP3) frames to get exact duration (seconds) + frame-level energy envelope
     bool parseMp3FramesAndEnvelope(
         std::vector<uint8_t> const& data,
         double& outDurationSec,
@@ -414,7 +420,6 @@ namespace EditorSuiteEngine {
         size_t pos = 0;
         size_t n = data.size();
 
-        // Parse ID3v2 header & optional TIT2 title
         if (n >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') {
             uint32_t tagSize =
                 ((static_cast<uint32_t>(data[6] & 0x7F)) << 21) |
@@ -455,10 +460,10 @@ namespace EditorSuiteEngine {
             64000, 80000, 96000, 112000, 128000, 144000, 160000, 0
         };
         static constexpr int kSampleRates[4][4] = {
-            { 11025, 12000, 8000,  0 }, // MPEG 2.5
-            { 0,     0,     0,     0 }, // reserved
-            { 22050, 24000, 16000, 0 }, // MPEG 2
-            { 44100, 48000, 32000, 0 }  // MPEG 1
+            { 11025, 12000, 8000,  0 },
+            { 0,     0,     0,     0 },
+            { 22050, 24000, 16000, 0 },
+            { 44100, 48000, 32000, 0 }
         };
 
         double totalSec = 0.0;
@@ -506,7 +511,6 @@ namespace EditorSuiteEngine {
                 continue;
             }
 
-            // Skip Xing / Info VBR metadata header frame so it isn't counted as audio
             bool isVbrHeader = false;
             size_t sideInfoOffset = (versionBits == 3)
                 ? ((channelMode == 3) ? 21 : 36)
@@ -522,11 +526,9 @@ namespace EditorSuiteEngine {
             if (!isVbrHeader) {
                 double frameDur = static_cast<double>(samplesPerFrame) / static_cast<double>(sampleRate);
 
-                // Extract perceptual energy from MP3 Layer III side-info global_gain + payload variance
                 float gainEnergy = 0.5f;
                 size_t hdrEnd = pos + 4 + ((data[pos + 1] & 0x01) == 0 ? 2 : 0);
                 if (layerBits == 1 && hdrEnd + 6 < pos + frameLen) {
-                    // Read global_gain bits from Layer III side info (logarithmic dB loudness)
                     uint32_t bits =
                         (static_cast<uint32_t>(data[hdrEnd + 2]) << 16) |
                         (static_cast<uint32_t>(data[hdrEnd + 3]) << 8) |
@@ -558,7 +560,6 @@ namespace EditorSuiteEngine {
 
         outDurationSec = totalSec;
 
-        // Resample frame energies onto a uniform 40 Hz (25ms) timeline
         size_t numWin = std::clamp<size_t>(static_cast<size_t>(std::ceil(totalSec * 40.0)), 80, 48000);
         outEnv40Hz.assign(numWin, 0.f);
         std::vector<int> winCounts(numWin, 0);
@@ -600,7 +601,6 @@ namespace EditorSuiteEngine {
             audioTrack = lel->m_level->m_audioTrack;
         }
 
-        // 1. If user explicitly requested custom MP3, try that first
         std::filesystem::path resolvedCustom;
         if (forceCustomMp3 && resolveMp3InputPath(g_state.customMp3Path, resolvedCustom)) {
             if (readFileBytes(resolvedCustom, audioBytes)) {
@@ -608,7 +608,6 @@ namespace EditorSuiteEngine {
             }
         }
 
-        // 2. Otherwise try Newgrounds songID across all GD & Geode storage directories
         if (audioBytes.empty() && !forceCustomMp3 && songID > 0) {
             sourceLabel = fmt::format("NG Song #{}", songID);
             for (auto const& dir : getCommonSearchDirs()) {
@@ -626,14 +625,12 @@ namespace EditorSuiteEngine {
             }
         }
 
-        // 3. If NG song isn't downloaded / unavailable, fall back to custom MP3 file if set!
         if (audioBytes.empty() && resolveMp3InputPath(g_state.customMp3Path, resolvedCustom)) {
             if (readFileBytes(resolvedCustom, audioBytes)) {
                 sourceLabel = resolvedCustom.filename().string();
             }
         }
 
-        // 4. Otherwise try official level audio track from APK/Resources
         if (audioBytes.empty() && songID <= 0) {
             if (auto* fu = CCFileUtils::sharedFileUtils()) {
                 std::string fileName = std::string(LevelTools::getAudioFileName(audioTrack));
@@ -665,7 +662,6 @@ namespace EditorSuiteEngine {
                     g_songData.songTitle = embeddedTitle;
                 }
             } else {
-                // Fallback for OGG / non-MP3 streams
                 g_songData.durationSec = std::clamp(static_cast<double>(audioBytes.size()) / 20000.0, 15.0, 600.0);
                 size_t numWindows = std::clamp<size_t>(static_cast<size_t>(g_songData.durationSec * 40.0), 160, 24000);
                 size_t bytesPerWin = std::max<size_t>(16, audioBytes.size() / numWindows);
@@ -690,7 +686,6 @@ namespace EditorSuiteEngine {
 
             size_t numWindows = env.size();
 
-            // 16-Band Equalizer peaks
             for (int b = 0; b < 16; ++b) {
                 size_t startW = (numWindows * b) / 16;
                 size_t endW = std::min(numWindows, (numWindows * (b + 1)) / 16);
@@ -701,13 +696,11 @@ namespace EditorSuiteEngine {
                     : 0.5f;
             }
 
-            // Positive onset flux
             std::vector<float> flux(numWindows, 0.f);
             for (size_t w = 1; w < numWindows; ++w) {
                 flux[w] = std::max(0.f, env[w] - env[w - 1]);
             }
 
-            // Autocorrelation BPM detector (75..195 BPM)
             float bestBPM = 130.f;
             double bestScore = -1.0;
             size_t scanLimit = std::min<size_t>(numWindows, 3200);
@@ -727,7 +720,6 @@ namespace EditorSuiteEngine {
             g_songData.detectedBPM = bestBPM;
             g_state.bpm = bestBPM;
 
-            // Beat Drop detector
             float bestDropScore = 0.f;
             float dropTime = std::min(15.f, static_cast<float>(g_songData.durationSec) * 0.25f);
             for (size_t w = 160; w + 80 < numWindows; ++w) {
@@ -945,7 +937,6 @@ namespace EditorSuiteEngine {
         x += 150.f;
     }
 
-    // All emitters advance `x` all the way to `targetEndX` so total duration is exact!
     void emitPlayerCube(BuildStream& bs, float& x, float targetEndX, float baseY, int groupID, float uPerSec, std::mt19937& rng) {
         float safeGap = snap30(std::clamp(uPerSec * 0.22f, 60.f, 150.f));
         std::uniform_int_distribution<int> patDist(0, g_state.allowOrbsPads ? 4 : 1);
@@ -1019,7 +1010,6 @@ namespace EditorSuiteEngine {
                 break;
             }
         }
-        // Pad cleanly to exact targetEndX
         while (x < targetEndX - 1.f && bs.canAdd(1)) {
             emitCustomGroundColumn(bs, x, baseY, groupID, false);
             x += 30.f;
@@ -1061,7 +1051,6 @@ namespace EditorSuiteEngine {
             }
             ++leg;
         }
-        // Pad corridor cleanly to exact targetEndX
         while (x < targetEndX - 1.f && bs.canAdd(2)) {
             emitCustomGroundColumn(bs, x, baseY, groupID, false);
             bs.addRaw(fmt::format("1,1,2,{},3,{},57,{};", x, baseY + gap + 30.f, groupID), 1);
@@ -1294,7 +1283,6 @@ namespace EditorSuiteEngine {
         BuildStream bs;
         bs.budget = std::clamp(g_state.maxObjects, 1000, 999999);
         bs.unlimited = g_state.unlimitedObjects;
-        // Enable compact mode automatically if full deco would exceed object budget for long runs (e.g. 4:11)
         if (!bs.unlimited && bs.budget < static_cast<int>(targetTotalSec * 65.0)) {
             bs.compactMode = true;
         }
@@ -1350,10 +1338,8 @@ namespace EditorSuiteEngine {
             int modePortal = pool[p % pool.size()];
             const char* signText = isDropSection ? "DROP!" : getModeShortSign(modePortal);
 
-            // Transition gate: first 30u at previous speed, speed portal at x+30, remaining 120u at new speed
             double gateTime = (30.0 / currentUPerSec) + (120.0 / nextUPerSec);
             if (remSec <= gateTime + 0.25) {
-                // Final micro-runway to hit exact targetTotalSec
                 float finalEndX = snap30(x + static_cast<float>(remSec * currentUPerSec));
                 while (x < finalEndX - 1.f && bs.canAdd(1)) {
                     emitCustomGroundColumn(bs, x, baseY, mainGroup, false);
@@ -1369,7 +1355,6 @@ namespace EditorSuiteEngine {
             remSec = targetTotalSec - elapsedSec;
 
             double thisPhraseSec = std::min(remSec, phraseTargetSec);
-            // Absorb tiny leftover sliver into final phrase so level ends on exact second
             if (remSec - thisPhraseSec < 1.2) {
                 thisPhraseSec = remSec;
             }
@@ -1404,7 +1389,6 @@ namespace EditorSuiteEngine {
             ++p;
         }
 
-        // Place finish marker right at the exact target time coordinate
         emitLilSign(bs, x, baseY, "GG!", mainGroup);
         for (int b = 0; b < 4; ++b) emitCustomGroundColumn(bs, x + b * 30.f, baseY, mainGroup, false);
 
@@ -1940,7 +1924,6 @@ protected:
         menu->setPosition({ cx, cy });
         page->addChild(menu);
 
-        // Row 1: Exact Length (Min : Sec) + Full Song Len + Analyze Song
         auto lenLbl = CCLabelBMFont::create("Len:", "goldFont.fnt");
         lenLbl->setScale(0.5f);
         lenLbl->setPosition({ cx - 202.f, cy + 58.f });
@@ -1975,7 +1958,6 @@ protected:
         analyzeBtn->setPosition({ 116.f, 58.f });
         menu->addChild(analyzeBtn);
 
-        // Row 2: Direct MP3 Support (when Newgrounds song isn't available)
         auto mp3Lbl = CCLabelBMFont::create("MP3:", "goldFont.fnt");
         mp3Lbl->setScale(0.5f);
         mp3Lbl->setPosition({ cx - 202.f, cy + 20.f });
@@ -2000,7 +1982,6 @@ protected:
         scanMp3Btn->setPosition({ 152.f, 20.f });
         menu->addChild(scanMp3Btn);
 
-        // Row 3: BPM & Object Budget
         auto bpmLbl = CCLabelBMFont::create("BPM:", "goldFont.fnt");
         bpmLbl->setScale(0.5f);
         bpmLbl->setPosition({ cx - 198.f, cy - 18.f });
@@ -2033,7 +2014,6 @@ protected:
         m_unlimLabel->setPosition({ cx + 156.f, cy - 18.f });
         page->addChild(m_unlimLabel);
 
-        // Row 4: Speed, Size, StartPos
         auto spdBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Speed >", "goldFont.fnt", "GJ_button_04.png", 0.48f),
             this, menu_selector(EditorSuitePopup::onCycleSpeed)
@@ -2070,7 +2050,6 @@ protected:
         m_startPosLabel->setPosition({ cx + 210.f, cy - 54.f });
         page->addChild(m_startPosLabel);
 
-        // Row 5: Generate + StartPos + Audit
         auto genBtn = CCMenuItemSpriteExtra::create(
             ButtonSprite::create("Generate Player-Level Run", "goldFont.fnt", "GJ_button_01.png", 0.56f),
             this, menu_selector(EditorSuitePopup::onGeneratePlayerLevel)
@@ -2363,7 +2342,7 @@ protected:
         }
         std::filesystem::path found;
         if (!EditorSuiteEngine::resolveMp3InputPath(g_state.customMp3Path, found)) {
-            Notification::create(fmt::format("MP3 not found: {}", g_state.customMp3Path), NotificationIcon::Error)->show();
+            Notification::create(fmt::format("MP3 not found: {}", g_state.customMp3Path), NotificationIcon::Warning)->show();
             return;
         }
         g_state.customMp3Path = found.string();
