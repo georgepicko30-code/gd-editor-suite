@@ -8,9 +8,9 @@
 	},
 	"id": "dev.custom.editor-suite",
 	"name": "Editor Suite",
-	"version": "v3.0.0",
+	"version": "v4.0.0",
 	"developer": "CustomDev",
-	"description": "4-Tab GD 2.2091 Editor Suite: 12 reachable gameplay modes (orbs, pads, speeds, Dash/Spider orbs, Full Level), Live AI Auto-Verifier, 4-layer deco, Clubstep Monsters, 2.2 Trigger Rigs, and Reachability Auditor.",
+	"description": "Song-Synced GD 2.2091 Editor Suite: BPM/Guideline sync, typable length, mode toggles (disable Dual), all speed portals + Mini portal, sloped corridors, saw-free 4-layer deco, Start Pos toggle, AI Verifier, and 8x8 Custom Song-Synced Drawing Canvas.",
 	"dependencies": {
 		"geode.node-ids": ">=1.20.0"
 	},
@@ -18,36 +18,29 @@
 		"open-suite-bind": {
 			"type": "keybind",
 			"name": "Open Editor Suite",
-			"description": "Opens the 4-Tab Editor Suite popup inside the level editor.",
+			"description": "Opens the Editor Suite popup inside the level editor.",
 			"default": ["Alt+E"],
 			"category": "editor"
 		},
 		"quick-gameplay-bind": {
 			"type": "keybind",
-			"name": "Quick Generate Gameplay",
-			"description": "Generates reachable gameplay at the camera center.",
+			"name": "Quick Generate Song-Synced Gameplay",
+			"description": "Generates song-synced gameplay using your active toggles and typable length.",
 			"default": ["Alt+G"],
 			"category": "editor"
 		},
 		"watch-verify-bind": {
 			"type": "keybind",
 			"name": "Watch AI Verify Level",
-			"description": "Launches Editor Playtest with the live AI Verifier playing your level.",
+			"description": "Launches Editor Playtest with the live AI Verifier playing the level.",
 			"default": ["Alt+V"],
 			"category": "editor"
 		},
 		"quick-deco-bind": {
 			"type": "keybind",
-			"name": "Quick 4-Layer Auto-Deco",
-			"description": "Applies 4-layer deco and configured Color/Pulse/Rotate triggers to selected blocks.",
+			"name": "Quick Saw-Free Block Deco",
+			"description": "Applies saw-free 4-layer deco and song-synced Color/Pulse triggers to selected blocks.",
 			"default": ["Alt+D"],
-			"category": "editor"
-		},
-		"quick-group-bind": {
-			"type": "keybind",
-			"name": "Wire Selection to Free Group & Triggers",
-			"description": "Assigns the next free Group ID to selected objects and spawns configured triggers.",
-			"default": ["Alt+F"],
 			"category": "editor"
 		},
 		"quick-snap-bind": {
